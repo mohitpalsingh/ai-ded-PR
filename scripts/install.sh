@@ -1,52 +1,107 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install ai-ded-pr on macOS (Apple Silicon / Metal optimised).
-# - Installs prerequisites via Homebrew (go, llama.cpp)
-# - Builds the binary and links it into ~/.local/bin (no sudo)
-# - Downloads the default local models into ~/.cache/ai-pr-review/models
+fail() { printf 'ai-ded-pr: %s\n' "$*" >&2; exit 1; }
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODEL_DIR="${HOME}/.cache/ai-pr-review/models"
-LLM_MODEL="${MODEL_DIR}/gemma-3-4b-it-Q4_K_M.gguf"
-LLM_URL="https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
-EMBED_MODEL="${MODEL_DIR}/embeddinggemma-300m-qat-Q8_0.gguf"
-EMBED_URL="https://huggingface.co/ggml-org/embeddinggemma-300m-qat-q8_0-GGUF/resolve/main/embeddinggemma-300m-qat-Q8_0.gguf"
+usage() {
+  cat <<'USAGE'
+Usage: scripts/install.sh [--binary PATH]
 
-echo "==> Installing prerequisites"
-if ! command -v brew >/dev/null 2>&1; then
-  echo "Homebrew is required. Install from https://brew.sh and re-run." >&2
-  exit 1
-fi
-brew install go llama.cpp 2>&1 | tail -n 5
-
-echo "==> Building ai-ded-pr"
-cd "${ROOT_DIR}"
-make build
-
-echo "==> Creating model cache"
-mkdir -p "${MODEL_DIR}"
-
-download() {
-  local url="$1" dest="$2" name="$3"
-  if [ -f "$dest" ]; then
-    echo "   $name already present; skipping"
-    return
-  fi
-  echo "   Downloading $name (resumes if interrupted)..."
-  curl -L --fail --progress-bar -C - -o "$dest.part" "$url" && mv "$dest.part" "$dest"
+Install ai-ded-pr in ~/.local/bin. Build from this checkout with an existing
+Go toolchain (Go may fetch module dependencies), or copy a built executable.
+Does not install prerequisites or download AI models.
+USAGE
 }
 
-download "$LLM_URL" "$LLM_MODEL" "Gemma 3 4B Q4"
-download "$EMBED_URL" "$EMBED_MODEL" "EmbeddingGemma 300M Q8 (optional semantic aid)"
-
-echo "==> Linking into ~/.local/bin"
-BIN_DIR="${HOME}/.local/bin"
-mkdir -p "${BIN_DIR}"
-ln -sf "${ROOT_DIR}/build/ai-ded-pr" "${BIN_DIR}/ai-ded-pr"
-case ":${PATH}:" in
-  *":${BIN_DIR}:"*) ;;
-  *) echo "   NOTE: add ${BIN_DIR} to your PATH:"; echo "         export PATH=\"${BIN_DIR}:\$PATH\"";;
+source_bin=
+case "${1:-}" in
+  "") [ "$#" -eq 0 ] || fail 'Unexpected empty argument.' ;;
+  --help|-h) [ "$#" -eq 1 ] || fail 'Unexpected argument.'; usage; exit 0 ;;
+  --binary)
+    [ "$#" -eq 2 ] && [ -f "$2" ] && [ -x "$2" ] || fail '--binary requires an executable file.'
+    case "$2" in /*) source_bin="$2" ;; *) source_bin="$PWD/$2" ;; esac ;;
+  *) fail "Unknown option: $1 (see --help)." ;;
 esac
 
-echo "==> Done. Run: ai-ded-pr --help"
+[[ "${HOME:-}" = /* && "$HOME" != / && -d "$HOME" ]] || fail 'HOME must be an existing absolute directory.'
+BIN_DIR="$HOME/.local/bin"
+TARGET="$BIN_DIR/ai-ded-pr"
+RECORD="$BIN_DIR/.ai-ded-pr.sha256"
+LOCK="$BIN_DIR/.ai-ded-pr-install.lock"
+[[ ! -L "$HOME/.local" && ! -L "$BIN_DIR" ]] || fail "Refusing symlinked install directory: $BIN_DIR"
+mkdir -p -- "$BIN_DIR"
+mkdir -- "$LOCK" 2>/dev/null || fail "Another install or uninstall may be active: $LOCK"
+
+stage=
+cleanup() {
+  if [ -n "$stage" ]; then
+    rm -f -- "$stage/binary" "$stage/record" "$stage/previous"
+    rmdir -- "$stage" || :
+  fi
+  rmdir -- "$LOCK" || :
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# This digest identifies files this installer owns; it does not authenticate
+# a user-supplied binary or replace release-asset verification.
+sha256() {
+  local line
+  if command -v shasum >/dev/null 2>&1; then
+    line=$(shasum -a 256 < "$1") || return
+  else
+    line=$(sha256sum < "$1") || return
+  fi
+  printf '%s\n' "${line%% *}"
+}
+
+existing=
+if [[ -e "$TARGET" || -L "$TARGET" || -e "$RECORD" || -L "$RECORD" ]]; then
+  [[ -f "$TARGET" && ! -L "$TARGET" && -f "$RECORD" && ! -L "$RECORD" ]] ||
+    fail "Refusing to replace an untracked file, symlink or ownership record in $BIN_DIR."
+  IFS= read -r recorded < "$RECORD" || fail "Unreadable ownership record: $RECORD"
+  [[ "$recorded" =~ ^[0-9a-f]{64}$ && "$(sha256 "$TARGET")" = "$recorded" ]] ||
+    fail "Installed binary differs from its ownership record: $TARGET"
+  existing=1
+fi
+
+stage=$(mktemp -d "$BIN_DIR/.ai-ded-pr-stage.XXXXXXXX")
+if [ -n "$source_bin" ]; then
+  cp -- "$source_bin" "$stage/binary"
+else
+  command -v go >/dev/null 2>&1 || fail 'Install Go first, or pass --binary PATH.'
+  ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  VERSION=$(cat "$ROOT_DIR/VERSION")
+  [ -n "$VERSION" ] || fail 'VERSION is empty.'
+  printf 'Building with the installed Go toolchain (Go may fetch module dependencies).\n'
+  (cd "$ROOT_DIR" && GOTOOLCHAIN=local go build -mod=readonly -trimpath -ldflags "-X main.version=$VERSION" -o "$stage/binary" ./cmd/review)
+fi
+chmod 0755 "$stage/binary"
+digest=$(sha256 "$stage/binary") || fail 'Could not compute the installed binary digest.'
+[[ "$digest" =~ ^[0-9a-f]{64}$ ]] || fail 'Unexpected SHA-256 output.'
+(umask 077; printf '%s\n' "$digest" > "$stage/record")
+
+# Stage on the destination filesystem so replacing the executable is atomic.
+# Keep a link to an existing owned executable until its new record is in place.
+if [ -n "$existing" ]; then
+  ln -- "$TARGET" "$stage/previous"
+fi
+mv -f -- "$stage/binary" "$TARGET"
+if ! mv -f -- "$stage/record" "$RECORD"; then
+  if [[ -f "$TARGET" && ! -L "$TARGET" && "$(sha256 "$TARGET")" = "$digest" ]]; then
+    if [ -n "$existing" ]; then
+      mv -f -- "$stage/previous" "$TARGET"
+    else
+      rm -f -- "$TARGET"
+    fi
+  fi
+  fail "Could not update the ownership record in $BIN_DIR."
+fi
+
+printf 'Installed %s. No AI models downloaded.\n' "$TARGET"
+case ":${PATH:-}:" in
+  *":$BIN_DIR:"*) ;;
+  *) printf 'Add %s to PATH to run ai-ded-pr by name.\n' "$BIN_DIR" ;;
+esac
+printf 'In a Git repository, run: ai-ded-pr --no-ai\n'

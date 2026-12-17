@@ -27,17 +27,15 @@ func (m *tuiModel) viewWelcome() string {
 	b.WriteString("Sources:\n")
 	b.WriteString("  g  GitHub pull request (URL)\n")
 	b.WriteString("  l  Local git diff (repo path)\n")
-	b.WriteString("  d  Download / setup local model\n\n")
-	b.WriteString("Review keys: n/p next/prev file, j/k scroll, m done, / ask, r replan, g new PR, q quit\n\n")
+	b.WriteString("  d  Local model setup info\n\n")
+	b.WriteString("Review keys: n/p next/prev file, j/k scroll, m done, / ask, r refresh notes, g new PR, q quit\n\n")
 	if m.status != "" {
 		b.WriteString(statusStyle.Render(m.status) + "\n")
 	}
-	if m.downloading {
-		b.WriteString(fmt.Sprintf("Downloading model: %.1f / %.1f MB\n", float64(m.dlDone)/1e6, float64(m.dlTotal)/1e6))
-	} else if _, err := os.Stat(m.cfg.LLMModel); err != nil {
-		b.WriteString(errStyle.Render("Model not set up yet: press d to download (~2.5GB) or continue with heuristic review.") + "\n")
+	if _, err := os.Stat(m.cfg.LLMModel); err != nil {
+		b.WriteString(statusStyle.Render("Built-in guide ready. Local AI is optional; press d for setup.") + "\n")
 	} else {
-		b.WriteString(okStyle.Render("Model available.") + "\n")
+		b.WriteString(okStyle.Render("Local model available.") + "\n")
 	}
 	return boxStyle.Render(b.String())
 }
@@ -75,12 +73,10 @@ func (m *tuiModel) viewLoading() string {
 	if m.pr != nil {
 		b.WriteString(statusStyle.Render(fmt.Sprintf("%d files changed, +%d/-%d", len(m.pr.Files), m.pr.TotalAdd, m.pr.TotalDel)) + "\n")
 	}
-	if m.downloading {
-		b.WriteString(fmt.Sprintf("downloading model: %.1f / %.1f MB\n", float64(m.dlDone)/1e6, float64(m.dlTotal)/1e6))
-	} else if m.status != "" {
+	if m.status != "" {
 		b.WriteString(statusStyle.Render(m.status) + "\n")
 	}
-	b.WriteString("\nThe review opens when the plan (order + rationales) is ready.\n")
+	b.WriteString("\nPreparing the file guide; local AI is optional.\n")
 	b.WriteString("q quit\n")
 	return boxStyle.Render(b.String())
 }
@@ -170,9 +166,13 @@ func (m *tuiModel) renderSidebar(width, height int) string {
 	for _, line := range windowLines(items, m.current, listH) {
 		b.WriteString(line + "\n")
 	}
-	b.WriteString("\n")
-	done, total := progressCounts(m.plan)
-	b.WriteString(statusStyle.Render(fmt.Sprintf("progress: %d/%d", done, total)) + "\n")
+	if n := m.pr.UnavailablePatches(); n > 0 {
+		b.WriteString(statusStyle.Render(trunc(fmt.Sprintf("No full patch: %d", n), width)) + "\n")
+	} else {
+		b.WriteString("\n")
+	}
+	done, skipped, total := progressCounts(m.plan)
+	b.WriteString(statusStyle.Render(trunc(fmt.Sprintf("progress: %d/%d · skipped %d", done, total, skipped), width)) + "\n")
 	b.WriteString(statusStyle.Render(trunc(m.status, width)))
 	return b.String()
 }
@@ -195,7 +195,7 @@ func (m *tuiModel) statusBar() string {
 	if m.viewport.TotalLineCount() > m.viewport.Height {
 		plain += fmt.Sprintf(" · %d%%", int(m.viewport.ScrollPercent()*100))
 	}
-	plain += " · m done · s skip · / ask · r replan · ? help · q quit"
+	plain += " · m done · s skip · / ask · r refresh notes · ? help · q quit"
 	if m.width > 0 && lipgloss.Width(plain) > m.width {
 		plain = trunc(plain, m.width)
 	}
@@ -317,18 +317,21 @@ func (m *tuiModel) paneWidths() (int, int) {
 	return leftWidth, rightWidth
 }
 
-func progressCounts(p *models.ReviewPlan) (int, int) {
+func progressCounts(p *models.ReviewPlan) (int, int, int) {
 	if p == nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	total := len(p.Steps)
-	done := 0
+	done, skipped := 0, 0
 	for _, s := range p.Steps {
-		if s.Status == models.StatusDone || s.Status == models.StatusSkipped {
+		if s.Status == models.StatusSkipped {
+			skipped++
+		}
+		if s.Status == models.StatusDone {
 			done++
 		}
 	}
-	return done, total
+	return done, skipped, total
 }
 
 func baseName(p string) string {

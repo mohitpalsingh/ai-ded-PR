@@ -19,16 +19,29 @@ type PullRequest struct {
 	TotalDel int           `json:"total_del"`
 }
 
+// UnavailablePatches counts files without a complete textual patch to inspect.
+func (p *PullRequest) UnavailablePatches() int {
+	n := 0
+	for _, f := range p.Files {
+		if f.PatchUnavailable || f.PatchPartial || f.Binary {
+			n++
+		}
+	}
+	return n
+}
+
 type ChangedFile struct {
-	Path      string `json:"path"`
-	OldPath   string `json:"old_path,omitempty"`
-	Status    string `json:"status"` // added, modified, deleted, renamed
-	Additions int    `json:"additions"`
-	Deletions int    `json:"deletions"`
-	Patch     string `json:"patch,omitempty"`
-	Binary    bool   `json:"binary"`
-	Language  string `json:"language,omitempty"`
-	Hunks     []Hunk `json:"hunks,omitempty"`
+	Path             string `json:"path"`
+	OldPath          string `json:"old_path,omitempty"`
+	Status           string `json:"status"` // added, modified, deleted, renamed
+	Additions        int    `json:"additions"`
+	Deletions        int    `json:"deletions"`
+	Patch            string `json:"patch,omitempty"`
+	PatchPartial     bool   `json:"patch_partial,omitempty"` // remote patch differs from the advertised line totals
+	PatchUnavailable bool   `json:"patch_unavailable,omitempty"`
+	Binary           bool   `json:"binary"`
+	Language         string `json:"language,omitempty"`
+	Hunks            []Hunk `json:"hunks,omitempty"`
 }
 
 type DiffLineType string
@@ -65,14 +78,15 @@ const (
 )
 
 type ReviewStep struct {
-	Order      int          `json:"order"`
-	Path       string       `json:"path"`
-	Rationale  string       `json:"rationale"`
-	Focus      []string     `json:"focus,omitempty"`
-	Risk       string       `json:"risk,omitempty"`
-	DependsOn  []string     `json:"depends_on,omitempty"`
-	EstMinutes int          `json:"est_minutes,omitempty"`
-	Status     ReviewStatus `json:"status"`
+	ModelAssisted bool         `json:"model_assisted,omitempty"`
+	Order         int          `json:"order"`
+	Path          string       `json:"path"`
+	Rationale     string       `json:"rationale"`
+	Focus         []string     `json:"focus,omitempty"`
+	Risk          string       `json:"risk,omitempty"`
+	DependsOn     []string     `json:"depends_on,omitempty"`
+	EstMinutes    int          `json:"est_minutes,omitempty"`
+	Status        ReviewStatus `json:"status"`
 }
 
 type ReviewPlan struct {

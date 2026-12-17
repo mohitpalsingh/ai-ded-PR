@@ -14,6 +14,7 @@ import (
 	"github.com/mohitpalsingh/ai-ded-pr/internal/config"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/core/models"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/core/review"
+	"github.com/mohitpalsingh/ai-ded-pr/internal/hosts/demo"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/hosts/github"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/hosts/localgit"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/modelsvc"
@@ -28,13 +29,12 @@ func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "diff" || os.Args[1] == "branch-diff" || os.Args[1] == "ask") {
 		if os.Args[1] == "branch-diff" {
 			args := []string{os.Args[0]}
-			if len(os.Args) >= 4 {
-				// ai-ded-pr branch-diff feature/xyz master
-				args = append(args, "-repo", ".")
-				args = append(args, "-base", os.Args[3])
-				args = append(args, "-head", os.Args[2])
-				args = append(args, os.Args[4:]...)
+			if len(os.Args) < 4 {
+				fmt.Fprintln(os.Stderr, "usage: ai-ded-pr branch-diff <head> <base>")
+				os.Exit(2)
 			}
+			args = append(args, "-repo", ".", "-base", os.Args[3], "-head", os.Args[2])
+			args = append(args, os.Args[4:]...)
 			os.Args = args
 		} else if os.Args[1] == "ask" {
 			args := []string{os.Args[0], "-ask"}
@@ -47,10 +47,12 @@ func main() {
 			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
 		}
 	}
+	demoFlag := flag.Bool("demo", false, "Open a bundled three-file review without Git, network, or AI models")
 	githubFlag := flag.String("github", "", "GitHub PR URL")
 	repoFlag := flag.String("repo", "", "Local git repo path")
-	baseFlag := flag.String("base", "HEAD~1", "Base ref for local diff")
-	headFlag := flag.String("head", "HEAD", "Head ref for local diff")
+	baseFlag := flag.String("base", "", "Base ref (default HEAD~1, or HEAD for --worktree)")
+	worktree := flag.Bool("worktree", false, "Review tracked working-tree and staged changes against the base ref")
+	headFlag := flag.String("head", "", "Head ref for local diff")
 	modelFlag := flag.String("model", "", "Path to GGUF model")
 	noAIFlag := flag.Bool("no-ai", false, "Disable local AI (heuristic only)")
 	askFlag := flag.Bool("ask", false, "Ask a question over a PR/repo and print relevant files")
@@ -59,6 +61,20 @@ func main() {
 	aiDumpFlag := flag.Bool("ai-dump", false, "Use local model in dump (requires --model or default model)")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
+	if *demoFlag {
+		if *githubFlag != "" || *repoFlag != "" || *baseFlag != "" || *headFlag != "" || *modelFlag != "" || *worktree || *aiDumpFlag {
+			fmt.Fprintln(os.Stderr, "--demo cannot be combined with source or model flags")
+			os.Exit(2)
+		}
+		*noAIFlag = true
+	}
+	if *worktree {
+		if *githubFlag != "" || *headFlag != "" {
+			fmt.Fprintln(os.Stderr, "--worktree cannot be combined with --github or --head")
+			os.Exit(2)
+		}
+		*headFlag = localgit.Worktree
+	}
 
 	if *versionFlag {
 		fmt.Println("ai-ded-pr", version)
@@ -74,13 +90,10 @@ func main() {
 	if *modelFlag != "" {
 		cfg.LLMModel = *modelFlag
 	}
-	if err := config.EnsureDir(cfg); err != nil {
-		fmt.Println("config dir error:", err)
-		os.Exit(1)
-	}
-
 	var opts []tui.Options
-	if *githubFlag != "" {
+	if *demoFlag {
+		opts = append(opts, tui.Options{Mode: 2, Source: "demo", AutoLoad: true, Version: version})
+	} else if *githubFlag != "" {
 		opts = append(opts, tui.Options{Mode: 0, Source: *githubFlag, AutoLoad: true, Version: version})
 	} else {
 		if *repoFlag == "" {
@@ -97,7 +110,9 @@ func main() {
 		ctx := context.Background()
 		var pr *models.PullRequest
 		var err error
-		if *githubFlag != "" {
+		if *demoFlag {
+			pr = demo.Load()
+		} else if *githubFlag != "" {
 			ref, e := github.MakeRefFromURL(*githubFlag)
 			if e != nil {
 				fmt.Println(e)
@@ -173,7 +188,9 @@ func main() {
 		ctx := context.Background()
 		var pr *models.PullRequest
 		var err error
-		if *githubFlag != "" {
+		if *demoFlag {
+			pr = demo.Load()
+		} else if *githubFlag != "" {
 			ref, e := github.MakeRefFromURL(*githubFlag)
 			if e != nil {
 				fmt.Println(e)
@@ -188,9 +205,9 @@ func main() {
 			fmt.Println("load err:", err)
 			os.Exit(1)
 		}
-		fmt.Printf("PR: %s (+%d/-%d) files=%d\n", pr.Title, pr.TotalAdd, pr.TotalDel, len(pr.Files))
+		fmt.Printf("PR: %s (+%d/-%d) files=%d patches-unavailable=%d\n", pr.Title, pr.TotalAdd, pr.TotalDel, len(pr.Files), pr.UnavailablePatches())
 		var client *modelsvc.Client
-		if *aiDumpFlag {
+		if *aiDumpFlag && !*noAIFlag {
 			mp := cfg.LLMModel
 			if *modelFlag != "" {
 				mp = *modelFlag
@@ -212,7 +229,7 @@ func main() {
 			}
 		}
 		var embedClient *modelsvc.Client
-		if *aiDumpFlag && client != nil {
+		if *aiDumpFlag && !*noAIFlag && client != nil {
 			if _, err := os.Stat(cfg.EmbedModel); err == nil {
 				srv, err := modelsvc.StartEmbeddingServer(ctx, "llama-server", cfg.EmbedModel, 18994, 2048)
 				if err == nil {
@@ -244,7 +261,6 @@ func main() {
 
 	m := tui.New(cfg, *noAIFlag, opts...)
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	m.SetProgram(p)
 
 	// Handle Ctrl+C / SIGTERM / SIGHUP without leaving llama-server children behind.
 	go func() {

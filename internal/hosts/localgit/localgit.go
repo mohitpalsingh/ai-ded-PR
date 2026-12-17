@@ -12,6 +12,9 @@ import (
 	"github.com/mohitpalsingh/ai-ded-pr/internal/hosts"
 )
 
+// Worktree is not a valid Git ref, so it cannot shadow a branch name.
+const Worktree = ":worktree"
+
 type Adapter struct {
 	RepoPath string
 	Base     string
@@ -20,7 +23,11 @@ type Adapter struct {
 
 func New(repoPath, base, head string) *Adapter {
 	if base == "" {
-		base = "HEAD~1"
+		if head == Worktree {
+			base = "HEAD"
+		} else {
+			base = "HEAD~1"
+		}
 	}
 	if head == "" {
 		head = "HEAD"
@@ -31,53 +38,69 @@ func New(repoPath, base, head string) *Adapter {
 func (a *Adapter) Name() string { return "local" }
 
 func (a *Adapter) Load(ctx context.Context) (*models.PullRequest, error) {
-	// Normalize to an absolute path so persisted review state is keyed per repo.
-	if abs, err := filepath.Abs(a.RepoPath); err == nil {
-		a.RepoPath = abs
-	}
-	// validate repo
-	if _, err := exec.CommandContext(ctx, "git", "-C", a.RepoPath, "rev-parse", "--is-inside-work-tree").Output(); err != nil {
-		return nil, fmt.Errorf("not a git repo: %s", a.RepoPath)
-	}
-	// resolve SHAs
-	baseSHA, _ := gitOut(ctx, a.RepoPath, "rev-parse", a.Base)
-	headSHA, _ := gitOut(ctx, a.RepoPath, "rev-parse", a.Head)
-	title := fmt.Sprintf("Local diff %s..%s", short(a.Base), short(a.Head))
-	// diff
-	out, err := exec.CommandContext(ctx, "git", "-C", a.RepoPath, "diff", "--no-color", "--unified=3", a.Base+"..."+a.Head).Output()
+	// A path inside a checkout means the whole repo. Don't let a user's
+	// diff.relative setting limit both the patch and its coverage check.
+	root, err := gitOut(ctx, a.RepoPath, "rev-parse", "--show-toplevel")
 	if err != nil {
-		out2, err2 := exec.CommandContext(ctx, "git", "-C", a.RepoPath, "diff", "--no-color", "--unified=3", a.Base, a.Head).Output()
-		if err2 == nil {
-			out = out2
-		} else {
-			// try working tree diff as last resort
-			out3, _ := exec.CommandContext(ctx, "git", "-C", a.RepoPath, "diff", "--no-color", "--unified=3", "HEAD").Output()
-			out = out3
-		}
+		return nil, fmt.Errorf("not a Git working tree: %s", a.RepoPath)
 	}
-	files := diff.ParseUnifiedDiff(string(out))
-	// If no changes between refs, try working tree diff
-	if len(files) == 0 {
-		out2, _ := exec.CommandContext(ctx, "git", "-C", a.RepoPath, "diff", "--no-color", "--unified=3", "HEAD").Output()
-		files = diff.ParseUnifiedDiff(string(out2))
-		if len(files) > 0 {
-			headSHA, _ = gitOut(ctx, a.RepoPath, "rev-parse", "HEAD")
-			a.Head = "WORKTREE"
+	repoPath := strings.TrimSuffix(root, "\n")
+	baseSHA, err := resolveCommit(ctx, repoPath, a.Base)
+	if err != nil {
+		return nil, err
+	}
+	headSHA := baseSHA
+	comparison := baseSHA
+	title := fmt.Sprintf("Tracked worktree changes against %s", short(a.Base))
+	if a.Head != Worktree {
+		headSHA, err = resolveCommit(ctx, repoPath, a.Head)
+		if err != nil {
+			return nil, err
+		}
+		comparison = baseSHA + "..." + headSHA
+		title = fmt.Sprintf("Local diff %s...%s", short(a.Base), short(a.Head))
+	}
+	args := []string{"diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-color", "--unified=3", comparison, "--"}
+	out, err := gitOut(ctx, repoPath, args...)
+	if err != nil {
+		return nil, fmt.Errorf("cannot compare %s and %s: %w", a.Base, a.Head, err)
+	}
+	files := diff.ParseUnifiedDiff(out)
+	// Verify exact path coverage independently of the human-readable patch
+	// parser, including unusual names. Fail closed rather than review a subset.
+	names, err := gitOut(ctx, repoPath, "diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--name-only", "-z", comparison, "--")
+	if err != nil {
+		return nil, fmt.Errorf("could not validate local file manifest: %w", err)
+	}
+	present := make(map[string]bool, len(files))
+	for _, f := range files {
+		present[f.Path] = true
+	}
+	list := strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
+	if names == "" {
+		list = nil
+	}
+	if len(list) != len(files) || len(present) != len(files) {
+		return nil, fmt.Errorf("local diff manifest mismatch; refusing a partial review")
+	}
+	for _, name := range list {
+		if !present[name] {
+			return nil, fmt.Errorf("local diff path %q was not represented correctly; refusing a partial review", name)
 		}
 	}
 	pr := &models.PullRequest{
 		Host:    "local",
 		Owner:   "",
-		Repo:    filepath.Base(a.RepoPath),
+		Repo:    filepath.Base(repoPath),
 		Number:  0,
 		Title:   title,
-		Body:    fmt.Sprintf("Local review for %s", a.RepoPath),
+		Body:    fmt.Sprintf("Local review for %s", repoPath),
 		Author:  "local",
 		BaseRef: a.Base,
 		HeadRef: a.Head,
 		BaseSHA: strings.TrimSpace(baseSHA),
 		HeadSHA: strings.TrimSpace(headSHA),
-		URL:     a.RepoPath,
+		URL:     repoPath,
 		Files:   files,
 	}
 	for _, f := range files {
@@ -95,6 +118,14 @@ func gitOut(ctx context.Context, repo string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
 	b, err := cmd.Output()
 	return string(b), err
+}
+
+func resolveCommit(ctx context.Context, repo, ref string) (string, error) {
+	s, err := gitOut(ctx, repo, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve Git ref %q: %w", ref, err)
+	}
+	return strings.TrimSpace(s), nil
 }
 
 func short(s string) string {

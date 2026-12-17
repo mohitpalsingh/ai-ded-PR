@@ -1,9 +1,12 @@
 name: CI
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     # Apple Silicon runner: same architecture we target (Metal, darwin/arm64).
-    runs-on: macos-14
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -12,8 +15,32 @@ jobs:
           check-latest: true
       - run: go build ./...
       - run: go vet ./...
-      - run: go test -race ./...
+      - run: bash scripts/installer_test.sh
+      - name: Standalone clean-HOME demo
+        run: |
+          go build -o "$RUNNER_TEMP/ai-ded-pr" ./cmd/review
+          export HOME="$(mktemp -d)"
+          ./scripts/install.sh --binary "$RUNNER_TEMP/ai-ded-pr"
+          cd "$HOME"
+          "$HOME/.local/bin/ai-ded-pr" --demo --dump | grep 'files=3 patches-unavailable=0'
+
+      - name: Offline regression suite (race tests, fixtures, and terminal smoke)
+        run: bash scripts/regression.sh --offline
       - run: test -z "$(gofmt -l cmd internal)"
       - run: go mod tidy -diff
       - run: bash -n scripts/install.sh && bash -n scripts/uninstall.sh && bash -n scripts/regression.sh && bash -n scripts/make-large-pr-fixture.sh && bash -n scripts/make-regression-fixture.sh
       - run: python3 -m py_compile scripts/ansi2svg.py
+      - name: Package CI build (unsigned)
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          version="$(tr -d '\r\n' < VERSION)"
+          name="ai-ded-pr-darwin-arm64-${GITHUB_SHA:0:12}.tar.gz"
+          go build -trimpath -ldflags "-X main.version=$version" -o "$RUNNER_TEMP/ai-ded-pr" ./cmd/review
+          tar -czf "$RUNNER_TEMP/package/$name" -C "$RUNNER_TEMP" ai-ded-pr -C "$GITHUB_WORKSPACE" LICENSE
+          (cd "$RUNNER_TEMP/package" && shasum -a 256 "$name" > "$name.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ai-ded-pr-darwin-arm64
+          path: ${{ runner.temp }}/package/*
+          if-no-files-found: error
+          retention-days: 14

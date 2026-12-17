@@ -3,36 +3,55 @@
 #   1. unit tests (rationale formatting, tolerance to model JSON quirks,
 #      persisted-summary override, state keying, download resume) with -race
 #   2. heuristic dump: every file gets a canonical 4-bullet rationale
-#   3. AI dump (default model): every file gets an AI-authored 4-bullet rationale
-#   4. TUI: model ready, ask rename, summaries for every file, no loading stalls
-#   5. SIGINT: graceful shutdown, no llama-server residue, memory watermark
+#   3. AI dump: all files remain navigable, with canonical 4-bullet rationales
+#   4. TUI: model enrichment is visible, help is reachable, summaries persist
+#   5. SIGINT in an owned terminal child: graceful shutdown, model ports freed
 #   5b. persisted summaries reused with --no-ai (never recalculated)
 #   6. ask subcommand
 #   7. large PR fixture: 1,200-line single-file rewrite + 121 files renders,
 #      keeps the diff pane on screen and scrolls to the last diff line
 #   8. clean shutdown (no stray processes, ports free)
 #
-# Usage: scripts/regression.sh [repo-path]   (default: a generated 4-file fixture)
-#
-# NOTE: this suite kills llama-server between steps and uses the same ports as
-# a live TUI (18973/18974/18993/18994). It refuses to start while an ai-ded-pr
-# session is already running, so close any open session first.
+# Usage: scripts/regression.sh [--offline] [repo-path]
+# The default uses generated fixtures. No user repository is modified.
+# --offline skips model subprocesses and prohibits Go dependency downloads.
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REAL_HOME="$HOME"
-TARGET_REPO="${1:-$ROOT_DIR/testdata/regression-repo}"
-BIN="/tmp/ai-ded-pr-regression"
-DEFAULT_MODEL="$REAL_HOME/.cache/ai-pr-review/models/gemma-3-4b-it-Q4_K_M.gguf"
-FALLBACK_MODEL="${AI_DED_PR_TEST_MODEL:-/tmp/gemma1b.gguf}"
-
-# Never trample a live session: the suite kills llama-server between steps and
-# reuses the model ports, which would strand an open TUI (and its in-flight
-# server would show up as false "residue" at the end).
-if pgrep -x llama-server >/dev/null 2>&1 || pgrep -f "ai-ded-pr" >/dev/null 2>&1; then
-  echo "refusing to run: an ai-ded-pr session (or llama-server) is already running."
-  echo "close it first — this suite kills llama-server and reuses ports 18973/18974/18993/18994."
+OFFLINE=0
+if [ "${1:-}" = "--offline" ]; then
+  OFFLINE=1
+  shift
+fi
+if [ "$#" -gt 1 ] || [[ "${1:-}" = -* ]]; then
+  echo "usage: scripts/regression.sh [--offline] [repo-path]" >&2
   exit 2
+fi
+INPUT_REPO="${1:-}"
+# Preserve relative caller paths before the suite changes HOME.
+if [ -n "$INPUT_REPO" ]; then
+  INPUT_REPO="$(cd -- "$INPUT_REPO" && pwd -P)" || exit 2
+fi
+DEFAULT_MODEL="$REAL_HOME/.cache/ai-pr-review/models/gemma-3-4b-it-Q4_K_M.gguf"
+FALLBACK_MODEL="${AI_DED_PR_TEST_MODEL:-}"
+
+ports_clear() {
+  local p
+  for p in 18973 18974 18993 18994; do
+    if lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
+      echo "model port $p is busy; no process was signaled" >&2
+      return 1
+    fi
+  done
+}
+if [ "$OFFLINE" -eq 0 ]; then
+  command -v lsof >/dev/null || { echo "lsof is required for model port checks" >&2; exit 2; }
+  ports_clear || exit 2
+  if [ ! -f "$DEFAULT_MODEL" ] && [ ! -f "$FALLBACK_MODEL" ]; then
+    echo "No model available. Use --offline or set AI_DED_PR_TEST_MODEL." >&2
+    exit 2
+  fi
 fi
 
 pass=0
@@ -47,18 +66,131 @@ has() { # has <file> <pattern> -> at least one match
   [ "$(grep -c -- "$2" "$1")" -ge 1 ]
 }
 
-strip_ansi() { sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$1"; }
+strip_ansi() { sed $'s/\033\\[[0-9;?]*[a-zA-Z]//g' "$1"; }
 
-# Isolate persisted state + config so regression runs never touch real review
-# progress. The model cache is symlinked so the real default model is used.
-GOCACHE_REAL="$(go env GOCACHE 2>/dev/null || true)"
-TEST_HOME="$(mktemp -d)"
-mkdir -p "$TEST_HOME/.cache/ai-pr-review"
-ln -sfn "$REAL_HOME/.cache/ai-pr-review/models" "$TEST_HOME/.cache/ai-pr-review/models"
-export HOME="$TEST_HOME"
+# One private directory owns the fixture trees, binary, captures, and state.
+# The default model cache is read through a symlink; no installer is invoked.
+RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ai-ded-pr-regression.XXXXXXXX")" || exit 1
+trap 'rm -rf -- "$RUN_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+TEST_HOME="$RUN_DIR/home"
+TARGET_REPO="${INPUT_REPO:-$RUN_DIR/small-fixture}"
+BIN="$RUN_DIR/ai-ded-pr-regression"
+GOCACHE_REAL="$(GOTOOLCHAIN=local go env GOCACHE 2>/dev/null || true)"
+GOMODCACHE_REAL="$(GOTOOLCHAIN=local go env GOMODCACHE 2>/dev/null || true)"
+mkdir -p "$TEST_HOME/.cache/ai-pr-review" "$RUN_DIR/tmp" "$RUN_DIR/git-template" || exit 1
+ln -s "$REAL_HOME/.cache/ai-pr-review/models" "$TEST_HOME/.cache/ai-pr-review/models" || exit 1
+export HOME="$TEST_HOME" TMPDIR="$RUN_DIR/tmp"
 [ -n "$GOCACHE_REAL" ] && export GOCACHE="$GOCACHE_REAL"
-trap 'rm -rf "$TEST_HOME"' EXIT
+[ -n "$GOMODCACHE_REAL" ] && export GOMODCACHE="$GOMODCACHE_REAL"
+if [ "$OFFLINE" -eq 1 ]; then
+  export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+fi
+# Ignore ambient Git overrides that could redirect a fixture's Git operations.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_NAMESPACE
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR="$RUN_DIR/git-template"
 STATE_DIR="$HOME/.cache/ai-pr-review/state"
+
+# A dedicated PTY gives the app a real terminal and gives the suite an exact
+# child PID. Nothing identifies processes by a name pattern or signals a
+# process that this function did not start.
+run_tui() { # run_tui <capture> <mode> <args...>
+  local capture="$1" mode="$2"
+  shift 2
+  python3 - "$capture" "$mode" "$@" <<'PYTHON'
+import errno
+import fcntl
+import os
+import pty
+import select
+import signal
+import struct
+import sys
+import termios
+import time
+
+capture, mode, *argv = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0:
+    try:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 140, 0, 0))
+        os.execv(argv[0], argv)
+    except OSError:
+        os._exit(127)
+
+def cancelled(signum, _frame):
+    raise SystemExit(128 + signum)
+
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, cancelled)
+
+reaped = False
+quit_sent = False
+help_sent = False
+tail = b""
+deadline = time.monotonic() + (300 if mode == "help" else 150 if mode == "signal" else 15)
+try:
+    with open(capture, "wb") as log:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if ready:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if chunk:
+                    log.write(chunk)
+                    tail = (tail + chunk)[-131072:]
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                reaped = True
+                if quit_sent and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+                    sys.exit(0)
+                sys.exit("TUI exited unexpectedly")
+            if quit_sent:
+                continue
+            if mode == "signal" and (b"model ready" in tail or b"Local model notes:" in tail):
+                os.kill(pid, signal.SIGINT)
+            elif mode == "help":
+                if not help_sent and b"Local model notes:" in tail:
+                    os.write(fd, b"?")
+                    help_sent = True
+                if not help_sent or b"jump to a changed dependency" not in tail:
+                    continue
+                os.write(fd, b"q")
+            elif mode == "plain" and b"progress:" in tail:
+                os.write(fd, b"q")
+            else:
+                continue
+            quit_sent = True
+            deadline = time.monotonic() + 12
+    sys.exit(f"TUI {mode} timed out; see capture")
+finally:
+    os.close(fd)
+    if not reaped:
+        # Until waitpid reaps this specific child, its PID cannot be reused.
+        # Prefer normal app shutdown, which also reaps the model servers it owns.
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        for _ in range(20):
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                break
+            time.sleep(0.1)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+PYTHON
+}
 
 echo "== 0. build & unit tests =="
 (cd "$ROOT_DIR" && go build -o "$BIN" ./cmd/review && go vet ./... && go test -race ./...) || { echo "build/test failure"; exit 1; }
@@ -67,10 +199,10 @@ V="$("$BIN" --version 2>/dev/null)"
 case "$V" in ai-ded-pr*) ok "version flag ($V)";; *) bad "version flag broken ($V)";; esac
 
 echo "== 1. repo =="
-if [ -z "${1:-}" ]; then
+if [ -z "$INPUT_REPO" ]; then
   # Self-contained default: a small, realistic 4-file change with two commits.
-  "$ROOT_DIR/scripts/make-regression-fixture.sh" "$TARGET_REPO" > /tmp/regr-fixture-small.txt 2>&1 \
-    || { cat /tmp/regr-fixture-small.txt; exit 1; }
+  "$ROOT_DIR/scripts/make-regression-fixture.sh" "$TARGET_REPO" > "$RUN_DIR/regr-fixture-small.txt" 2>&1 \
+    || { cat "$RUN_DIR/regr-fixture-small.txt"; exit 1; }
 fi
 if ! git -C "$TARGET_REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "not a git repo: $TARGET_REPO"; exit 1
@@ -83,55 +215,51 @@ FILES="$("$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD --no-ai --dump 2>/d
 ok "file count detected ($FILES)"
 
 echo "== 2. heuristic dump: canonical 4-bullet for every file =="
-"$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD --no-ai --dump > /tmp/regr-noai.txt 2>&1
-check "heuristic Intent bullets"    "$FILES" "$(grep -c -- 'rationale: - Intent:' /tmp/regr-noai.txt)"
-check "heuristic Dependencies"      "$FILES" "$(grep -c -- '^- Dependencies:' /tmp/regr-noai.txt)"
-check "heuristic Verify"            "$FILES" "$(grep -c -- '^- Verify:' /tmp/regr-noai.txt)"
-check "heuristic Risk"              "$FILES" "$(grep -c -- '^- Risk:' /tmp/regr-noai.txt)"
+"$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD --no-ai --dump > "$RUN_DIR/regr-noai.txt" 2>&1
+check "heuristic Intent bullets"    "$FILES" "$(grep -c -- 'rationale: - Intent:' "$RUN_DIR/regr-noai.txt")"
+check "heuristic Dependencies"      "$FILES" "$(grep -c -- '^- Dependencies:' "$RUN_DIR/regr-noai.txt")"
+check "heuristic Verify"            "$FILES" "$(grep -c -- '^- Verify:' "$RUN_DIR/regr-noai.txt")"
+check "heuristic Risk"              "$FILES" "$(grep -c -- '^- Risk:' "$RUN_DIR/regr-noai.txt")"
 
-echo "== 3. AI dump (default model preferred) =="
-MODEL_ARGS=()
-USE_DEFAULT=0
-if [ -f "$DEFAULT_MODEL" ]; then
-  USE_DEFAULT=1; echo "  using default model: $DEFAULT_MODEL"
-elif [ -f "$FALLBACK_MODEL" ]; then
-  MODEL_ARGS=(--model "$FALLBACK_MODEL"); echo "  using fallback model: $FALLBACK_MODEL"
-else
-  bad "no model available (install one or set AI_DED_PR_TEST_MODEL)"; MODEL_ARGS=(--no-ai)
-fi
-"$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD --ai-dump --dump ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} > /tmp/regr-ai.txt 2>&1
-AI_AUTHORED="$(grep -c -- 'rationale: - Intent: modifies ' /tmp/regr-ai.txt || true)"
-AI_AUTHORED=$((FILES - AI_AUTHORED))
-check "AI Intent bullets"        "$FILES" "$(grep -c -- 'rationale: - Intent:' /tmp/regr-ai.txt)"
-check "AI Dependencies"          "$FILES" "$(grep -c -- '^- Dependencies:' /tmp/regr-ai.txt)"
-check "AI Verify"                "$FILES" "$(grep -c -- '^- Verify:' /tmp/regr-ai.txt)"
-check "AI Risk"                  "$FILES" "$(grep -c -- '^- Risk:' /tmp/regr-ai.txt)"
-check "AI errors"                "0"      "$(grep -c 'ERROR' /tmp/regr-ai.txt || true)"
-if [ "$USE_DEFAULT" = "1" ]; then
-  check "AI-authored rationales (all files)" "$FILES" "$AI_AUTHORED"
-else
-  [ "$AI_AUTHORED" -ge 1 ] && ok "AI-authored rationales ($AI_AUTHORED)" || bad "no AI-authored rationales"
-fi
-DEPS_FILES="$(grep -c -- 'deps:' /tmp/regr-ai.txt || true)"
-[ "$DEPS_FILES" -ge 1 ] && ok "dependency jump links ($DEPS_FILES files)" || bad "no dependency links in AI plan"
+MODEL_ARGS=(--no-ai)
+if [ "$OFFLINE" -eq 0 ]; then
+  ports_clear || exit 2
+  echo "== 3. AI dump (default model preferred) =="
+  MODEL_ARGS=()
+  if [ -f "$DEFAULT_MODEL" ]; then
+    echo "  using default model: $DEFAULT_MODEL"
+  elif [ -f "$FALLBACK_MODEL" ]; then
+    MODEL_ARGS=(--model "$FALLBACK_MODEL"); echo "  using fallback model: $FALLBACK_MODEL"
+  else
+    echo "Model disappeared before regression started" >&2; exit 2
+  fi
+  "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD --ai-dump --dump ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} > "$RUN_DIR/regr-ai.txt" 2>&1
+  check "AI Intent bullets"        "$FILES" "$(grep -c -- 'rationale: - Intent:' "$RUN_DIR/regr-ai.txt")"
+  check "AI Dependencies"          "$FILES" "$(grep -c -- '^- Dependencies:' "$RUN_DIR/regr-ai.txt")"
+  check "AI Verify"                "$FILES" "$(grep -c -- '^- Verify:' "$RUN_DIR/regr-ai.txt")"
+  check "AI Risk"                  "$FILES" "$(grep -c -- '^- Risk:' "$RUN_DIR/regr-ai.txt")"
+  check "AI errors"                "0"      "$(grep -c 'ERROR' "$RUN_DIR/regr-ai.txt" || true)"
+  DEPS_FILES="$(grep -c -- 'deps:' "$RUN_DIR/regr-ai.txt" || true)"
+  [ "$DEPS_FILES" -ge 1 ] && ok "dependency jump links ($DEPS_FILES files)" || bad "no dependency links in AI plan"
 
-echo "== 4. TUI with default model =="
-pkill -f "llama-server" 2>/dev/null; sleep 1
-( sleep 120; printf '?'; sleep 2; printf '\003' ) | script -q /dev/null "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} > /tmp/regr-tui.txt 2>&1
-strip_ansi /tmp/regr-tui.txt > /tmp/regr-tui.clean.txt
-has /tmp/regr-tui.clean.txt "model ready" && ok "model ready shown" || bad "model ready not shown"
-has /tmp/regr-tui.clean.txt "/ ask" && ok "ask footer (not search)" || bad "ask footer missing"
-has /tmp/regr-tui.clean.txt "ask changed files" && ok "ask help text" || bad "ask help text missing"
-has /tmp/regr-tui.clean.txt "jump to a changed dependency" && ok "dep jump help" || bad "dep jump help missing"
-has /tmp/regr-tui.clean.txt "return after a dependency jump" && ok "dep back help" || bad "dep back help missing"
-has /tmp/regr-tui.clean.txt "The review opens when the plan" && ok "loading screen shown while planning" || bad "loading screen never shown"
-check "no loading stalls"     "0" "$(grep -c '(loading...)' /tmp/regr-tui.clean.txt || true)"
-has /tmp/regr-tui.clean.txt "progress: 0/$FILES" && ok "progress line" || bad "progress line missing"
+  echo "== 4. TUI with default model =="
+  ports_clear || exit 2
+  run_tui "$RUN_DIR/regr-tui.txt" help "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} || bad "TUI model/help smoke did not complete"
+  strip_ansi "$RUN_DIR/regr-tui.txt" > "$RUN_DIR/regr-tui.clean.txt"
+  AI_AUTHORED="$(sed -n 's/.*Local model notes: \([0-9][0-9]*\)\/.*/\1/p' "$RUN_DIR/regr-tui.clean.txt" | tail -1)"
+  [ "${AI_AUTHORED:-0}" -ge 1 ] && ok "model notes rendered ($AI_AUTHORED/$FILES)" || bad "no model notes rendered"
+  has "$RUN_DIR/regr-tui.clean.txt" "/ ask" && ok "ask footer (not search)" || bad "ask footer missing"
+  has "$RUN_DIR/regr-tui.clean.txt" "ask changed files" && ok "ask help text" || bad "ask help text missing"
+  has "$RUN_DIR/regr-tui.clean.txt" "jump to a changed dependency" && ok "dep jump help" || bad "dep jump help missing"
+  has "$RUN_DIR/regr-tui.clean.txt" "return after a dependency jump" && ok "dep back help" || bad "dep back help missing"
+  check "no loading stalls"     "0" "$(grep -c '(loading...)' "$RUN_DIR/regr-tui.clean.txt" || true)"
+  has "$RUN_DIR/regr-tui.clean.txt" "progress: 0/$FILES" && ok "progress line" || bad "progress line missing"
 
-SLUG="$(printf '%s' "$REPO_ABS" | sed 's#[/:,?#*\\ ]#_#g')"
-STATEFILE="$(ls -t "$STATE_DIR"/${SLUG}-*.json 2>/dev/null | head -1)"
-if [ -n "$STATEFILE" ]; then
-  read -r ENTRIES OKS < <(python3 - "$STATEFILE" <<'PY'
+  # Only the small fixture can have written state under this private HOME.
+  STATE_FILES=("$STATE_DIR"/*.json)
+  STATEFILE="${STATE_FILES[0]}"
+  if [ "${#STATE_FILES[@]}" -eq 1 ] && [ -f "$STATEFILE" ]; then
+    read -r ENTRIES OKS < <(python3 - "$STATEFILE" <<'PY'
 import json, sys
 st = json.load(open(sys.argv[1]))
 sums = st.get("summaries") or {}
@@ -139,57 +267,51 @@ labels = ("- Intent:", "- Dependencies:", "- Verify:", "- Risk:")
 bad = sum(1 for s in sums.values() if any(l not in s for l in labels))
 print(len(sums), len(sums) - bad)
 PY
-)
-  check "persisted summaries"          "$FILES" "$ENTRIES"
-  check "persisted canonical summaries" "$FILES" "$OKS"
-  if [ "$USE_DEFAULT" = "1" ]; then
-    HEUR="$(python3 -c "import json,sys;print(sum(1 for s in (json.load(open(sys.argv[1])).get('summaries') or {}).values() if s.startswith('- Intent: modifies ')))" "$STATEFILE")"
-    check "persisted AI-authored" "$FILES" "$((FILES - HEUR))"
+  )
+    check "persisted model summaries"    "${AI_AUTHORED:-0}" "${ENTRIES:-missing}"
+    check "persisted canonical summaries" "${AI_AUTHORED:-0}" "${OKS:-missing}"
+  else
+    bad "expected exactly one state file for the small review"
   fi
+
+  echo "== 4b. SIGINT graceful shutdown of the owned TUI =="
+  ports_clear || exit 2
+  if run_tui "$RUN_DIR/regr-sigint.txt" signal "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"}; then
+    ok "owned TUI exited on SIGINT"
+  else
+    bad "owned TUI did not exit cleanly on SIGINT"
+  fi
+  ports_clear && ok "no model listeners remain" || exit 1
+
+  echo "== 5. persisted summaries reused with --no-ai (never recalculated) =="
+  BEFORE="$(shasum "$STATEFILE" 2>/dev/null | awk '{print $1}')"
+  run_tui "$RUN_DIR/regr-noai-tui.txt" plain "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD --no-ai || bad "no-ai TUI did not exit cleanly"
+  strip_ansi "$RUN_DIR/regr-noai-tui.txt" > "$RUN_DIR/regr-noai-tui.clean.txt"
+  has "$RUN_DIR/regr-noai-tui.clean.txt" "progress: 0/$FILES" && ok "no-ai auto-loads review screen" || bad "no-ai did not auto-load review screen"
+  [ "$(grep -c -- '- Intent:' "$RUN_DIR/regr-noai-tui.clean.txt")" -ge 1 ] && ok "persisted summaries rendered without model" || bad "no persisted summary rendered in --no-ai run"
+  AFTER="$(shasum "$STATEFILE" 2>/dev/null | awk '{print $1}')"
+  check "state unchanged by --no-ai run" "$BEFORE" "$AFTER"
 else
-  bad "state file for $SLUG not found"
+  echo "== 3–5. model-assisted steps skipped (--offline) =="
+  if run_tui "$RUN_DIR/regr-noai-tui.txt" plain "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD --no-ai; then
+    ok "offline TUI opened and quit"
+  else
+    bad "offline TUI could not open and quit"
+  fi
 fi
-
-echo "== 4b. SIGINT graceful shutdown (and memory watermark) =="
-pkill -x llama-server 2>/dev/null; sleep 1
-( sleep 120; printf '\003' ) | script -q /dev/null "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} > /tmp/regr-sigint.txt 2>&1 &
-STARTER_PID=$!
-READY=0
-for _ in $(seq 1 40); do
-  if grep -q "model ready" /tmp/regr-sigint.txt 2>/dev/null; then READY=1; break; fi
-  sleep 2
-done
-[ "$READY" = "1" ] && ok "sigint run reached model ready" || bad "sigint run never reached model ready"
-LSPID="$(pgrep -x llama-server | head -1)"
-if [ -n "$LSPID" ]; then
-  RSS_KB="$(ps -o rss= -p "$LSPID" 2>/dev/null | tr -d ' ')"
-  [ -n "$RSS_KB" ] && echo "  INFO: llama-server RSS ~$((RSS_KB / 1024)) MB (resident incl. shared file pages)"
-fi
-pkill -INT -f "$BIN --repo" 2>/dev/null
-sleep 8
-pgrep -f "$BIN --repo" >/dev/null 2>&1 && bad "TUI survived SIGINT" || ok "TUI exited on SIGINT"
-pgrep -x llama-server >/dev/null 2>&1 && bad "llama-server survived SIGINT" || ok "llama-server stopped on SIGINT"
-wait "$STARTER_PID" 2>/dev/null
-
-echo "== 5. persisted summaries reused with --no-ai (never recalculated) =="
-BEFORE="$(shasum "$STATEFILE" 2>/dev/null | awk '{print $1}')"
-( sleep 10; printf '\003' ) | script -q /dev/null "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD --no-ai > /tmp/regr-noai-tui.txt 2>&1
-strip_ansi /tmp/regr-noai-tui.txt > /tmp/regr-noai-tui.clean.txt
-has /tmp/regr-noai-tui.clean.txt "progress: 0/$FILES" && ok "no-ai auto-loads review screen" || bad "no-ai did not auto-load review screen"
-[ "$(grep -c -- '- Intent:' /tmp/regr-noai-tui.clean.txt)" -ge 1 ] && ok "persisted summaries rendered without model" || bad "no persisted summary rendered in --no-ai run"
-AFTER="$(shasum "$STATEFILE" 2>/dev/null | awk '{print $1}')"
-check "state unchanged by --no-ai run" "$BEFORE" "$AFTER"
 
 echo "== 6. ask subcommand =="
+if [ "$OFFLINE" -eq 0 ]; then ports_clear || exit 2; fi
 ASK_QUERY="${AI_DED_PR_TEST_QUERY:-token}"
-"$BIN" ask "$ASK_QUERY" --repo "$REPO_ABS" --base HEAD~1 --head HEAD ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} > /tmp/regr-ask.txt 2>&1
+"$BIN" ask "$ASK_QUERY" --repo "$REPO_ABS" --base HEAD~1 --head HEAD ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} > "$RUN_DIR/regr-ask.txt" 2>&1
 ASK_RC=$?
 check "ask exits 0" "0" "$ASK_RC"
-[ "$(grep -c 'Relevant files' /tmp/regr-ask.txt)" -ge 1 ] && ok "ask returns relevant files" || bad "ask returned no results"
+[ "$(grep -c 'Relevant files' "$RUN_DIR/regr-ask.txt")" -ge 1 ] && ok "ask returns relevant files" || bad "ask returned no results"
 
 echo "== 7. large PR fixture (1k+ LOC in one file, 121 files) =="
-FIXTURE="$ROOT_DIR/testdata/large-pr-repo"
-"$ROOT_DIR/scripts/make-large-pr-fixture.sh" "$FIXTURE" > /tmp/regr-fixture.txt 2>&1
+FIXTURE="$RUN_DIR/large-fixture"
+"$ROOT_DIR/scripts/make-large-pr-fixture.sh" "$FIXTURE" > "$RUN_DIR/regr-fixture.txt" 2>&1 \
+  || { cat "$RUN_DIR/regr-fixture.txt"; exit 1; }
 LARGE_FILES="$("$BIN" --repo "$FIXTURE" --base base --head large-pr --no-ai --dump 2>/dev/null | sed -n 's/.*files=\([0-9]*\).*/\1/p' | head -1)"
 check "large PR file count" "121" "$LARGE_FILES"
 LARGE_PLAN="$("$BIN" --repo "$FIXTURE" --base base --head large-pr --no-ai --dump 2>/dev/null | grep -c -- 'rationale: - Intent:' || true)"
@@ -197,22 +319,17 @@ check "large PR plan covers every file" "121" "$LARGE_PLAN"
 # The real regression: the pane must stay on screen with 121 files, and the
 # tail of the 2,400-line single-file diff must be reachable.
 if (cd "$ROOT_DIR" && go test ./internal/tui -count=1 \
-  -run 'TestLargePR|TestLargeDiff|TestCapDiff|TestWindowLines|TestWrapCodeLine|TestFooterFits|TestMarkDoneKeepsScroll' > /tmp/regr-large.txt 2>&1); then
+  -run 'TestLargePR|TestLargeDiff|TestCapDiff|TestWindowLines|TestWrapCodeLine|TestFooterFits|TestMarkDoneKeepsScroll' > "$RUN_DIR/regr-large.txt" 2>&1); then
   ok "large PR render + full scroll"
 else
-  cat /tmp/regr-large.txt
+  cat "$RUN_DIR/regr-large.txt"
   bad "large PR render + full scroll"
 fi
 
-echo "== 8. clean shutdown =="
-sleep 1
-LEFT="$(pgrep -f 'llama-server' | wc -l | tr -d ' ')"
-check "no llama-server residue" "0" "$LEFT"
-PORTS_BUSY=0
-for p in 18973 18974 18993 18994; do
-  if lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then PORTS_BUSY=$((PORTS_BUSY + 1)); fi
-done
-check "ai-ded-pr ports free" "0" "$PORTS_BUSY"
+if [ "$OFFLINE" -eq 0 ]; then
+  echo "== 8. clean shutdown =="
+  ports_clear && ok "model ports free" || bad "model ports still busy; no process was signaled"
+fi
 
 echo
 echo "======================================"

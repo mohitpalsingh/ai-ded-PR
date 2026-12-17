@@ -1,9 +1,14 @@
 package review
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/mohitpalsingh/ai-ded-pr/internal/core/models"
@@ -11,41 +16,31 @@ import (
 
 func StatePath(pr *models.PullRequest) string {
 	home, _ := os.UserHomeDir()
-	key := pr.Host + "-" + pr.Owner + "-" + pr.Repo + "-" + itoa(pr.Number)
-	if pr.URL != "" {
-		key = safe(pr.URL)
+	// Length prefixes keep path, status, and patch boundaries unambiguous.
+	// Don't migrate the old head-only key: it cannot prove review identity.
+	h := sha256.New()
+	var prefix [8]byte
+	field := func(s string) {
+		binary.LittleEndian.PutUint64(prefix[:], uint64(len(s)))
+		h.Write(prefix[:])
+		io.WriteString(h, s)
 	}
-	if pr.HeadSHA != "" {
-		key += "-" + shortSHA(pr.HeadSHA)
+	for _, s := range []string{"review-snapshot-v1", pr.Host, pr.Owner, pr.Repo, pr.URL, strconv.Itoa(pr.Number), pr.BaseRef, pr.HeadRef, pr.BaseSHA, pr.HeadSHA} {
+		field(s)
+	}
+	for _, f := range pr.Files {
+		field(f.Path)
+		field(f.OldPath)
+		field(f.Status)
+		field(strconv.Itoa(f.Additions))
+		field(strconv.Itoa(f.Deletions))
+		field(strconv.FormatBool(f.PatchUnavailable))
+		field(strconv.FormatBool(f.PatchPartial))
+		field(strconv.FormatBool(f.Binary))
+		field(f.Patch)
 	}
 	dir := filepath.Join(home, ".cache", "ai-pr-review", "state")
-	os.MkdirAll(dir, 0755)
-	return filepath.Join(dir, key+".json")
-}
-
-func shortSHA(s string) string {
-	if len(s) > 10 {
-		s = s[:10]
-	}
-	return s
-}
-
-func safe(s string) string {
-	repl := strings.NewReplacer("/", "_", ":", "_", "\\", "_", "#", "_", "?", "_", "*", "_", " ", "_")
-	return repl.Replace(s)
-}
-
-func itoa(n int) string {
-	// simple
-	if n == 0 {
-		return "local"
-	}
-	s := ""
-	for n > 0 {
-		s = string(rune('0'+n%10)) + s
-		n /= 10
-	}
-	return s
+	return filepath.Join(dir, hex.EncodeToString(h.Sum(nil))+".json")
 }
 
 // stateVersion 2: pre-v2 summaries could contain bullets silently clipped by
@@ -54,6 +49,8 @@ func itoa(n int) string {
 const stateVersion = 2
 
 type State struct {
+	snapshot  *models.PullRequest
+	path      string
 	Version   int               `json:"version,omitempty"`
 	Done      map[string]bool   `json:"done"`
 	Skipped   map[string]bool   `json:"skipped"`
@@ -63,11 +60,14 @@ type State struct {
 
 func LoadState(pr *models.PullRequest) *State {
 	st := &State{Done: map[string]bool{}, Skipped: map[string]bool{}, Notes: map[string]string{}}
-	b, err := os.ReadFile(StatePath(pr))
+	st.snapshot, st.path = pr, StatePath(pr)
+	b, err := os.ReadFile(st.path)
 	if err != nil {
 		return st
 	}
-	json.Unmarshal(b, st)
+	if err := json.Unmarshal(b, st); err != nil {
+		return &State{snapshot: pr, path: st.path, Done: map[string]bool{}, Skipped: map[string]bool{}, Notes: map[string]string{}}
+	}
 	if st.Version < stateVersion {
 		st.Summaries = nil
 	}
@@ -83,10 +83,39 @@ func LoadState(pr *models.PullRequest) *State {
 	return st
 }
 
-func SaveState(pr *models.PullRequest, st *State) {
+// SaveState atomically replaces the snapshot. An interrupted write preserves
+// the last complete review; errors reach the UI rather than implying a save.
+func SaveState(pr *models.PullRequest, st *State) error {
 	st.Version = stateVersion
-	b, _ := json.MarshalIndent(st, "", "  ")
-	os.WriteFile(StatePath(pr), b, 0644)
+	path := st.path
+	if st.snapshot != pr || path == "" {
+		path = StatePath(pr)
+		st.snapshot, st.path = pr, path
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".review-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(b); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // Apply restores statuses and persisted per-file summaries onto a plan so

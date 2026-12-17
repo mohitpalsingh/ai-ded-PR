@@ -27,6 +27,9 @@ func TestStatePathUniquePerRepoAndDiff(t *testing.T) {
 	if StatePath(&base) != StatePath(&same) {
 		t.Fatal("state path must be stable for the same repo/diff")
 	}
+	if err := SaveState(&base, LoadState(&base)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(filepath.Dir(StatePath(&base))); err != nil {
 		t.Fatalf("state dir should have been created: %v", err)
 	}
@@ -46,6 +49,9 @@ func TestLegacyStateDropsStaleSummaries(t *testing.T) {
 		"summaries": map[string]string{"a.go": "- Intent: clipped text ending mid"},
 	}
 	b, _ := json.Marshal(legacy)
+	if err := os.MkdirAll(filepath.Dir(StatePath(pr)), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(StatePath(pr), b, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -69,5 +75,38 @@ func TestLegacyStateDropsStaleSummaries(t *testing.T) {
 	}
 	if !got.Done["a.go"] {
 		t.Fatalf("progress must survive reload: %v", got.Done)
+	}
+}
+
+func TestSnapshotScopeAndPrivateSave(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	pr := &models.PullRequest{URL: "/same", BaseRef: "main", HeadSHA: "aaa", Files: []models.ChangedFile{{Path: "a", Patch: "+x"}}}
+	s := LoadState(pr)
+	s.Done["a"] = true
+	if err := SaveState(pr, s); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(StatePath(pr))
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("state not private: %v %v", info, err)
+	}
+	changed := *pr
+	changed.Files = []models.ChangedFile{{Path: "a", Patch: "+y"}}
+	if LoadState(&changed).Done["a"] {
+		t.Fatal("working tree edit inherited done")
+	}
+	changed = *pr
+	changed.BaseSHA = "other"
+	if LoadState(&changed).Done["a"] {
+		t.Fatal("different base inherited done")
+	}
+	if !LoadState(pr).Done["a"] {
+		t.Fatal("same snapshot lost progress")
+	}
+	if err := os.WriteFile(StatePath(pr), []byte(`{"done":{"a":true},`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if LoadState(pr).Done["a"] {
+		t.Fatal("corrupt state loaded")
 	}
 }

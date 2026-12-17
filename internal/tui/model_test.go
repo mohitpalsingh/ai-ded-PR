@@ -57,56 +57,35 @@ func TestDependencyJumpAndBack(t *testing.T) {
 	}
 }
 
-// The review screen must not open before the plan is ready: while the model
-// is starting we stay on the loading screen, and only planReadyMsg opens it.
-func TestReviewOpensOnlyWhenPlanReady(t *testing.T) {
+// The manifest opens before inference and late model output cannot reorder
+// the list, jump to another file, or erase decisions made while reading.
+func TestModelEnrichesWithoutMovingReader(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	m := New(config.Default(), false)
-	m.pr = &models.PullRequest{Files: []models.ChangedFile{{Path: "a.go", Additions: 2, Deletions: 1}}}
-	if cmd := m.beginLoading("starting local Gemma (Metal)"); cmd == nil {
-		t.Fatal("beginLoading should return a spinner tick")
+	m.pr = &models.PullRequest{Files: []models.ChangedFile{{Path: "a.go"}, {Path: "b.go"}}}
+	plan := &models.ReviewPlan{Steps: []models.ReviewStep{{Path: "a.go"}, {Path: "b.go"}}}
+	_, cmd := m.Update(planReadyMsg{plan: plan})
+	if m.screen != screenReview || cmd != nil {
+		t.Fatal("review blocked by missing/not-yet-ready model")
 	}
-	if m.screen != screenLoading {
-		t.Fatalf("screen = %v, want screenLoading", m.screen)
+	m.current = 1
+	m.plan.Steps[1].Status = models.StatusDone
+	_, cmd = m.Update(serverReadyMsg{client: modelsvc.NewClient("http://127.0.0.1:1")})
+	if cmd == nil || m.screen != screenReview {
+		t.Fatal("server readiness should schedule notes only")
 	}
-
-	// The model becomes ready: planning kicks off, review must stay closed.
-	_, cmd := m.Update(serverReadyMsg{client: modelsvc.NewClient("http://127.0.0.1:1")})
-	if cmd == nil {
-		t.Fatal("expected a plan command once the model is ready")
-	}
-	if m.screen != screenLoading {
-		t.Fatalf("review opened before the plan was ready (screen=%v)", m.screen)
-	}
-
-	// The plan arrives: now the review opens, with content already in place.
-	plan := &models.ReviewPlan{Steps: []models.ReviewStep{{
-		Path: "a.go", Order: 1, Status: models.StatusPending,
-		Rationale: "- Intent: x\n- Dependencies: y\n- Verify: z\n- Risk: w",
-	}}}
-	_, _ = m.Update(planReadyMsg{plan: plan})
-	if m.screen != screenReview {
-		t.Fatalf("review did not open on planReadyMsg (screen=%v)", m.screen)
+	_, _ = m.Update(planReadyMsg{fromAI: true, plan: &models.ReviewPlan{Steps: []models.ReviewStep{{Path: "b.go", ModelAssisted: true, Rationale: "- Intent: new note"}, {Path: "unknown", ModelAssisted: true, Rationale: "ignore"}}}})
+	if m.current != 1 || len(m.plan.Steps) != 2 || m.plan.Steps[1].Path != "b.go" || m.plan.Steps[1].Status != models.StatusDone || m.summary["b.go"] != "- Intent: new note" || m.summary["unknown"] != "" {
+		t.Fatal("model changed selection, manifest, or marks")
 	}
 }
-
-// A failed model startup must never strand the user on the loading screen:
-// the heuristic plan is used and the review opens.
-func TestModelUnavailableStillOpensReview(t *testing.T) {
+func TestFailedModelDoesNotRemoveBaseline(t *testing.T) {
 	m := New(config.Default(), false)
-	m.pr = &models.PullRequest{Files: []models.ChangedFile{{Path: "a.go", Additions: 2, Deletions: 1}}}
-	m.beginLoading("starting local Gemma (Metal)")
-
+	m.pr = &models.PullRequest{Files: []models.ChangedFile{{Path: "a.go"}}}
+	_, _ = m.Update(planReadyMsg{plan: &models.ReviewPlan{Steps: []models.ReviewStep{{Path: "a.go"}}}})
 	_, cmd := m.Update(serverReadyMsg{err: errNotHealthy})
-	if cmd == nil {
-		t.Fatal("expected a fallback plan command when the model is unavailable")
-	}
-	msg := cmd() // heuristic plan runs offline
-	_, _ = m.Update(msg)
-	if m.screen != screenReview {
-		t.Fatalf("review did not open after fallback (screen=%v)", m.screen)
-	}
-	if m.plan == nil || len(m.plan.Steps) != 1 {
-		t.Fatalf("fallback plan = %+v, want 1 step", m.plan)
+	if cmd != nil || m.screen != screenReview || len(m.plan.Steps) != 1 {
+		t.Fatal("model failure should leave baseline open")
 	}
 }
 
@@ -232,5 +211,59 @@ func TestDependencyJumpNoDeps(t *testing.T) {
 	}
 	if m.status == "" {
 		t.Fatal("want a status hint when a file has no dependencies")
+	}
+}
+
+func TestSkippedIsNotReviewed(t *testing.T) {
+	p := &models.ReviewPlan{Steps: []models.ReviewStep{{Status: models.StatusDone}, {Status: models.StatusSkipped}, {Status: models.StatusPending}}}
+	d, s, n := progressCounts(p)
+	if d != 1 || s != 1 || n != 3 {
+		t.Fatalf("got %d reviewed, %d skipped of %d", d, s, n)
+	}
+}
+func TestMissingModelsNeverFetchAutomatically(t *testing.T) {
+	c := config.Config{LLMModel: t.TempDir() + "/missing", EmbedModel: t.TempDir() + "/missing"}
+	m := New(c, false)
+	if cmd := m.Init(); cmd != nil || !m.modelUnavailable {
+		t.Fatal("fresh offline start must not download a model")
+	}
+}
+func TestPreviousSourceCannotOverwriteCurrentReview(t *testing.T) {
+	m := New(config.Default(), true)
+	m.generation = 2
+	pr := &models.PullRequest{Title: "new"}
+	m.pr = pr
+	_, _ = m.Update(prLoadedMsg{generation: 1, pr: &models.PullRequest{Title: "old"}})
+	_, _ = m.Update(planReadyMsg{generation: 1, plan: &models.ReviewPlan{Summary: "old"}})
+	if m.pr != pr || m.plan != nil {
+		t.Fatal("stale source or plan overwrote current review")
+	}
+}
+
+func TestEscDiscardsLateLoadAndSearch(t *testing.T) {
+	m := New(config.Default(), true)
+	m.screen = screenForm
+	m.sourceMode = 2
+	_, load := m.Update(keyMsg("enter"))
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	_, _ = m.Update(load())
+	if m.screen != screenWelcome || m.pr != nil {
+		t.Fatal("canceled source reopened")
+	}
+	m.pr = &models.PullRequest{}
+	m.plan = &models.ReviewPlan{Steps: []models.ReviewStep{{Path: "a"}, {Path: "b"}}}
+	m.screen = screenQuery
+	old := searchDoneMsg{generation: m.generation, queryID: m.queryID, results: []string{"b"}}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	_, _ = m.Update(old)
+	if m.current != 0 {
+		t.Fatal("canceled search changed selection")
+	}
+}
+func TestVeryLongLineHasBoundedVisiblePreview(t *testing.T) {
+	raw := "+" + strings.Repeat("é", 900000)
+	rendered := strings.Join(wrapCodeLine(raw, 80), "")
+	if !strings.Contains(rendered, "bytes omitted from display]") || len(rendered) > maxDisplayLineBytes+100 || strings.Contains(rendered, "�") {
+		t.Fatal("giant line was not visibly, safely bounded")
 	}
 }

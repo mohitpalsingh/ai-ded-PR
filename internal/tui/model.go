@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -16,6 +17,7 @@ import (
 	"github.com/mohitpalsingh/ai-ded-pr/internal/config"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/core/models"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/core/review"
+	"github.com/mohitpalsingh/ai-ded-pr/internal/hosts/demo"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/hosts/github"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/hosts/localgit"
 	"github.com/mohitpalsingh/ai-ded-pr/internal/modelsvc"
@@ -38,11 +40,18 @@ type tuiModel struct {
 
 	shutdownOnce sync.Once
 
-	noAI        bool
-	client      *modelsvc.Client
-	server      *modelsvc.Server
-	embedClient *modelsvc.Client
-	embedServer *modelsvc.Server
+	generation       uint64
+	modelUnavailable bool
+	enriching        bool
+	enrichCancel     context.CancelFunc
+	shownDiffStart   int
+	queryID          uint64
+	queryCancel      context.CancelFunc
+	noAI             bool
+	client           *modelsvc.Client
+	server           *modelsvc.Server
+	embedClient      *modelsvc.Client
+	embedServer      *modelsvc.Server
 
 	spinner  spinner.Model
 	sourceIn textinput.Model
@@ -52,7 +61,7 @@ type tuiModel struct {
 	viewport viewport.Model
 
 	screen     screen
-	sourceMode int // 0 github 1 local
+	sourceMode int // 0 github 1 local 2 bundled demo
 
 	pr      *models.PullRequest
 	plan    *models.ReviewPlan
@@ -77,26 +86,26 @@ type tuiModel struct {
 	height int
 	help   bool
 
-	downloading bool
-	dlDone      int64
-	dlTotal     int64
-	program     *tea.Program
-	autoLoad    bool
+	autoLoad bool
 }
 
 type prLoadedMsg struct {
-	pr  *models.PullRequest
-	err error
+	generation uint64
+	pr         *models.PullRequest
+	err        error
 }
 type planReadyMsg struct {
-	plan   *models.ReviewPlan
-	err    error
-	fromAI bool
+	generation uint64
+	plan       *models.ReviewPlan
+	err        error
+	fromAI     bool
 }
 type searchDoneMsg struct {
-	query   string
-	results []string
-	err     error
+	queryID    uint64
+	generation uint64
+	query      string
+	results    []string
+	err        error
 }
 type serverReadyMsg struct {
 	client      *modelsvc.Client
@@ -110,15 +119,6 @@ type embedReadyMsg struct {
 	server *modelsvc.Server
 	err    error
 }
-
-type downloadProgressMsg struct {
-	downloaded int64
-	total      int64
-}
-type downloadDoneMsg struct {
-	err error
-}
-type modelMissingMsg struct{}
 
 type Options struct {
 	Mode     int
@@ -146,10 +146,10 @@ func New(cfg config.Config, noAI bool, opts ...Options) *tuiModel {
 	m.sourceIn.Placeholder = "https://github.com/owner/repo/pull/123  OR  /path/to/repo"
 	m.sourceIn.Width = 60
 	m.baseIn = textinput.New()
-	m.baseIn.Placeholder = "base (default HEAD~1)"
+	m.baseIn.Placeholder = "base (HEAD~1; HEAD for :worktree)"
 	m.baseIn.Width = 30
 	m.headIn = textinput.New()
-	m.headIn.Placeholder = "head (default HEAD)"
+	m.headIn.Placeholder = "head (HEAD, or :worktree)"
 	m.headIn.Width = 30
 	m.queryIn = textinput.New()
 	m.queryIn.Placeholder = "ask about this PR: e.g. which files touch auth?"
@@ -181,9 +181,10 @@ func (m *tuiModel) Init() tea.Cmd {
 		if _, err := os.Stat(m.cfg.LLMModel); err == nil {
 			cmds = append(cmds, m.startServerCmd())
 		} else {
-			cmds = append(cmds, m.downloadModelCmd())
+			m.modelUnavailable = true
+			m.status = "No local model installed. Using the built-in review guide."
 		}
-		if _, err := os.Stat(m.cfg.EmbedModel); err == nil {
+		if _, err := os.Stat(m.cfg.EmbedModel); err == nil && !m.modelUnavailable {
 			cmds = append(cmds, m.startEmbedServerCmd())
 		}
 	}
@@ -248,12 +249,18 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case prLoadedMsg:
+		if v.generation != m.generation {
+			return m, nil
+		}
 		if v.err != nil {
 			m.screen = screenForm
 			m.status = "load error: " + v.err.Error()
 			return m, nil
 		}
 		m.pr = v.pr
+		m.summary = map[string]string{}
+		m.shownPath = ""
+		m.queryResults = nil
 		m.plan = nil // a plan from an earlier source must never leak through
 		m.state = review.LoadState(v.pr)
 		m.depStack = nil
@@ -277,57 +284,66 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.summary[path] = review.FormatRationale(raw, cf)
 			}
 		}
-		// The review screen opens only once the plan is ready. While the model
-		// warms up (or downloads) we stay on the loading screen — the user
-		// never sees an unordered, placeholder review reshuffle under them.
-		switch {
-		case m.downloading:
-			return m, m.beginLoading("downloading local model (one-time, ~2.5 GB)")
-		case m.noAI || m.client != nil:
-			return m, tea.Batch(
-				m.beginLoading("planning review — ordering files & writing rationales"),
-				m.planCmd(),
-			)
-		default:
-			return m, m.beginLoading("starting local Gemma (Metal)")
-		}
+		// Navigation is deterministic and does not wait for a model. Once it
+		// exists, model notes may enrich known paths but never move the reader.
+		return m, tea.Batch(m.beginLoading("preparing file order and diff"), m.planCmd(false))
 
 	case planReadyMsg:
-		if v.err != nil {
-			m.status = "plan error: " + v.err.Error()
+		if v.generation != m.generation {
+			return m, nil
 		}
-		if v.plan != nil {
-			m.plan = v.plan
-			m.depStack = nil
-			review.ApplyState(m.plan, m.state)
-		}
-		if m.plan == nil && m.pr != nil {
-			p, _ := review.NewPlanner(nil, nil).Plan(context.Background(), m.pr)
-			m.plan = p
-			review.ApplyState(m.plan, m.state)
-		}
-		if v.fromAI && m.plan != nil {
-			// Persist the AI summary for every file exactly once. Summaries
-			// already persisted (loaded above into m.summary) always win, so
-			// replans and later sessions never change them.
-			for i := range m.plan.Steps {
-				s := m.plan.Steps[i]
-				if strings.TrimSpace(s.Rationale) == "" {
-					continue
-				}
-				if old, ok := m.summary[s.Path]; ok && strings.Contains(old, "- Intent:") {
-					continue
-				}
-				m.summary[s.Path] = s.Rationale
+		if v.fromAI {
+			m.enriching = false
+			if m.enrichCancel != nil {
+				m.enrichCancel()
+				m.enrichCancel = nil
 			}
-			m.saveProgress()
+			if m.plan == nil || v.plan == nil || v.err != nil {
+				m.status = "Local notes unavailable; built-in guide is still active."
+				return m, nil
+			}
+			notes := map[string]models.ReviewStep{}
+			for _, s := range v.plan.Steps {
+				if s.ModelAssisted {
+					notes[s.Path] = s
+				}
+			}
+			count := 0
+			for i := range m.plan.Steps {
+				target := &m.plan.Steps[i]
+				n, ok := notes[target.Path]
+				if !ok {
+					continue
+				}
+				target.Rationale = n.Rationale
+				target.ModelAssisted = true
+				m.summary[target.Path] = n.Rationale
+				count++
+			}
+			m.status = fmt.Sprintf("Local model notes: %d/%d", count, len(m.plan.Steps))
+			if count > 0 {
+				m.saveProgress()
+				m.setDiffContent()
+			}
+			return m, nil
 		}
+		if v.plan == nil || v.err != nil {
+			m.screen = screenForm
+			m.status = "Could not prepare the file list"
+			return m, nil
+		}
+		m.plan = v.plan
+		review.ApplyState(m.plan, m.state)
 		m.current = firstPending(m.plan)
 		m.screen = screenReview
 		m.setDiffContent()
-		return m, nil
+		return m, m.enrichCmd(false)
 
 	case searchDoneMsg:
+		if v.generation != m.generation || v.queryID != m.queryID || m.screen != screenQuery {
+			return m, nil
+		}
+		m.cancelSearch()
 		if v.err != nil {
 			m.status = "ask error: " + v.err.Error()
 		} else {
@@ -364,6 +380,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case serverReadyMsg:
+		m.modelUnavailable = v.err != nil
 		if v.err == nil {
 			m.client = v.client
 			m.server = v.server
@@ -373,46 +390,12 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.planner.Client = m.client
 			}
 			m.status = "model ready"
-			// The source is loaded but the plan isn't: plan now, stay on the
-			// loading screen until planReadyMsg opens the review.
-			if m.pr != nil && m.plan == nil && m.screen == screenLoading {
-				m.loadingMsg = "planning review — ordering files & writing rationales"
-				return m, m.planCmd()
-			}
+			return m, m.enrichCmd(false)
 		} else {
-			m.status = "model unavailable: " + v.err.Error()
-			// Never strand the user on the loading screen: fall back to the
-			// heuristic plan (no model) so the review still opens.
-			if m.pr != nil && m.plan == nil && m.screen == screenLoading {
-				m.loadingMsg = "model unavailable — using heuristic review order"
-				return m, m.planCmd()
-			}
+			m.status = "Model unavailable; using built-in guide: " + v.err.Error()
 		}
 		return m, nil
 
-	case downloadProgressMsg:
-		m.dlDone = v.downloaded
-		m.dlTotal = v.total
-		if v.total > 0 {
-			m.status = fmt.Sprintf("downloading model... %.0f%%", 100*float64(v.downloaded)/float64(v.total))
-		} else {
-			m.status = "downloading model..."
-		}
-		return m, nil
-
-	case downloadDoneMsg:
-		m.downloading = false
-		if v.err != nil {
-			m.status = "download failed: " + v.err.Error()
-			// Unblock a waiting review with the heuristic plan.
-			if m.pr != nil && m.plan == nil && m.screen == screenLoading {
-				m.loadingMsg = "model download failed — using heuristic review order"
-				return m, m.planCmd()
-			}
-			return m, nil
-		}
-		m.status = "model downloaded; starting..."
-		return m, m.startServerCmd()
 	}
 	return m, nil
 }
@@ -442,7 +425,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.screen = screenForm
 			m.sourceIn.Focus()
 		case "d":
-			return m, m.downloadModelCmd()
+			m.status = "Use --model /path/to/trusted.gguf with llama-server installed; no downloads are started."
+			return m, nil
+
 		case "q":
 			m.cancel()
 			return m, tea.Quit
@@ -453,7 +438,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			return m, m.loadPRCmd()
 		case "esc":
+			m.discardSource()
 			m.screen = screenWelcome
+			return m, nil
 		case "tab":
 			// cycle inputs for local mode
 			if m.sourceMode == 1 {
@@ -508,6 +495,15 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		case "m":
 			if m.plan != nil && m.current < len(m.plan.Steps) {
+				path := m.plan.Steps[m.current].Path
+				if m.pr != nil {
+					for _, f := range m.pr.Files {
+						if f.Path == path && (f.PatchUnavailable || f.PatchPartial || f.Binary) {
+							m.status = "No complete text patch. Skip or inspect in a local checkout."
+							return m, nil
+						}
+					}
+				}
 				m.plan.Steps[m.current].Status = models.StatusDone
 				m.saveProgress()
 				m.setDiffContent()
@@ -534,17 +530,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.queryIn.Focus()
 			return m, nil
 		case "r":
-			if m.pr != nil {
-				if m.planner == nil {
-					m.planner = review.NewPlanner(m.client, m.embedClient)
-				}
-				m.planner.Client = m.client
-				return m, tea.Batch(
-					m.beginLoading("replanning — ordering files & writing rationales"),
-					m.planCmd(),
-				)
-			}
+			return m, m.enrichCmd(true)
 		case "g":
+			m.discardSource()
 			m.screen = screenWelcome
 		case "up", "k":
 			m.viewport.LineUp(1)
@@ -562,12 +550,14 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			q := strings.TrimSpace(m.queryIn.Value())
 			m.queryIn.Blur()
 			if q == "" {
+				m.cancelSearch()
 				m.screen = screenReview
 				return m, nil
 			}
 			m.status = "asking..."
 			return m, m.searchCmd(q)
 		case "esc":
+			m.cancelSearch()
 			m.queryIn.Blur()
 			m.screen = screenReview
 		}
@@ -598,7 +588,19 @@ func (m *tuiModel) startEmbedServerCmd() tea.Cmd {
 	}
 }
 
+func (m *tuiModel) discardSource() {
+	m.cancelSearch()
+	m.generation++
+	if m.enrichCancel != nil {
+		m.enrichCancel()
+		m.enrichCancel = nil
+	}
+	m.enriching = false
+	m.pr, m.plan = nil, nil
+}
 func (m *tuiModel) loadPRCmd() tea.Cmd {
+	m.discardSource()
+	generation := m.generation
 	mode := m.sourceMode
 	src := strings.TrimSpace(m.sourceIn.Value())
 	base := strings.TrimSpace(m.baseIn.Value())
@@ -606,74 +608,78 @@ func (m *tuiModel) loadPRCmd() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(m.ctx, 120*time.Second)
 		defer cancel()
+		if mode == 2 {
+			return prLoadedMsg{generation: generation, pr: demo.Load()}
+		}
 		if mode == 0 {
 			ref, err := github.MakeRefFromURL(src)
 			if err != nil {
-				return prLoadedMsg{err: err}
+				return prLoadedMsg{generation: generation, err: err}
 			}
 			c := github.New("")
 			pr, err := c.LoadPR(ctx, ref)
-			return prLoadedMsg{pr: pr, err: err}
+			return prLoadedMsg{generation: generation, pr: pr, err: err}
 		}
 		ad := localgit.New(src, base, head)
 		pr, err := ad.Load(ctx)
-		return prLoadedMsg{pr: pr, err: err}
+		return prLoadedMsg{generation: generation, pr: pr, err: err}
 	}
 }
 
-func (m *tuiModel) planCmd() tea.Cmd {
+// Optional enrichment is bound to this snapshot and does not block input.
+func (m *tuiModel) enrichCmd(force bool) tea.Cmd {
+	if m.noAI || m.client == nil || m.pr == nil || m.plan == nil || m.enriching || len(m.plan.Steps) == 0 {
+		return nil
+	}
+	if !force && len(m.summary) == len(m.plan.Steps) {
+		return nil
+	}
+	m.enriching = true
+	m.status = "Review ready; preparing local notes."
+	return m.planCmd(true)
+}
+func (m *tuiModel) planCmd(enrich bool) tea.Cmd {
+	generation, embed := m.generation, m.embedClient
 	pr := m.pr
 	client := m.client
 	ctx := m.ctx
+	if enrich {
+		ctx, m.enrichCancel = context.WithCancel(ctx)
+	} else {
+		client = nil
+		embed = nil
+	}
 	return func() tea.Msg {
 		pctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
-		planner := review.NewPlanner(client, m.embedClient)
+		planner := review.NewPlanner(client, embed)
 		plan, err := planner.Plan(pctx, pr)
-		return planReadyMsg{plan: plan, err: err, fromAI: client != nil}
+		return planReadyMsg{generation: generation, plan: plan, err: err, fromAI: enrich}
 	}
 }
 
+func (m *tuiModel) cancelSearch() {
+	m.queryID++
+	if m.queryCancel != nil {
+		m.queryCancel()
+		m.queryCancel = nil
+	}
+}
 func (m *tuiModel) searchCmd(q string) tea.Cmd {
+	m.cancelSearch()
+	qid := m.queryID
+	generation, embed := m.generation, m.embedClient
 	pr := m.pr
 	client := m.client
-	ctx := m.ctx
+	ctx, cancelSearch := context.WithCancel(m.ctx)
+	m.queryCancel = cancelSearch
 	return func() tea.Msg {
 		sctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
-		planner := review.NewPlanner(client, m.embedClient)
+		planner := review.NewPlanner(client, embed)
 		res := planner.Search(sctx, pr, q)
-		return searchDoneMsg{query: q, results: res}
+		return searchDoneMsg{queryID: qid, generation: generation, query: q, results: res}
 	}
-}
-
-func (m *tuiModel) downloadModelCmd() tea.Cmd {
-	m.downloading = true
-	m.dlDone = 0
-	m.dlTotal = 0
-	go func() {
-		if err := config.EnsureDir(m.cfg); err != nil {
-			if m.program != nil {
-				m.program.Send(downloadDoneMsg{err: err})
-			}
-			return
-		}
-		err := modelsvc.Download(m.ctx, m.cfg.LLMModelURL, m.cfg.LLMModel, func(d, t int64) {
-			if m.program != nil {
-				m.program.Send(downloadProgressMsg{downloaded: d, total: t})
-			}
-		})
-		// optional: download embedding model for semantic aid (best effort)
-		if err == nil {
-			if _, e := os.Stat(m.cfg.EmbedModel); e != nil {
-				_ = modelsvc.Download(m.ctx, m.cfg.EmbedModelURL, m.cfg.EmbedModel, nil)
-			}
-		}
-		if m.program != nil {
-			m.program.Send(downloadDoneMsg{err: err})
-		}
-	}()
-	return nil
 }
 
 func (m *tuiModel) saveProgress() {
@@ -700,7 +706,9 @@ func (m *tuiModel) saveProgress() {
 			st.Skipped[s.Path] = true
 		}
 	}
-	review.SaveState(m.pr, st)
+	if err := review.SaveState(m.pr, st); err != nil {
+		m.status = "Progress not saved: " + err.Error()
+	}
 	m.state = st
 }
 
@@ -715,7 +723,6 @@ func (m *tuiModel) Shutdown() {
 		}
 	})
 }
-func (m *tuiModel) SetProgram(p *tea.Program) { m.program = p }
 
 // beginLoading switches to the loading screen and returns a spinner tick so
 // the indicator animates. Every long operation (model start, planning,
@@ -750,8 +757,16 @@ func (m *tuiModel) setDiffContent() {
 		summary = m.plan.Steps[m.current].Rationale
 	}
 	b.WriteString("Rationale:\n")
+
 	if summary != "" {
 		b.WriteString(summary + "\n")
+	}
+	if m.plan.Steps[m.current].ModelAssisted {
+		b.WriteString("Source: local model + rules\n")
+	} else if _, ok := m.summary[path]; ok {
+		b.WriteString("Source: saved model-assisted note\n")
+	} else {
+		b.WriteString("Source: built-in rules\n")
 	}
 	if len(m.plan.Steps[m.current].Focus) > 0 || len(m.plan.Steps[m.current].DependsOn) > 0 {
 		b.WriteString("\n")
@@ -777,7 +792,20 @@ func (m *tuiModel) setDiffContent() {
 	w := m.viewport.Width
 	content := wrapText(b.String(), w)
 	content += "\n--- diff ---\n"
-	if cf != nil {
+	diffStart := strings.Count(content, "\n")
+	offset := m.viewport.YOffset
+	if path == m.shownPath && offset >= m.shownDiffStart {
+		offset += diffStart - m.shownDiffStart
+	}
+	m.shownDiffStart = diffStart
+	if cf != nil && cf.PatchUnavailable {
+		content += "(Patch unavailable from source; inspect a local checkout.)"
+	} else if cf != nil && cf.Binary {
+		content += "(Binary file; no textual diff.)"
+	} else if cf != nil {
+		if cf.PatchPartial {
+			content += "(Partial patch from source; inspect a local checkout for the complete diff.)\n"
+		}
 		// Diff lines are hard-wrapped exactly at the pane width: no word
 		// reflow, so indentation and spacing in code survive the render.
 		content += colorizeDiff(capDiff(cf.Patch), w)
@@ -786,7 +814,7 @@ func (m *tuiModel) setDiffContent() {
 	}
 	m.viewport.SetContent(content)
 	// Clamp the offset after the content (or the window) changed size.
-	m.viewport.SetYOffset(m.viewport.YOffset)
+	m.viewport.SetYOffset(offset)
 	// Switching files starts at the top; marking done/skipping or resizing
 	// keeps the reader where they were in a long diff.
 	if path != m.shownPath {
@@ -1027,21 +1055,35 @@ func statusIcon(s models.ReviewStatus) string {
 // it: every character is preserved in order, so code indentation, runs of
 // spaces and punctuation survive the render. Tabs are expanded first because
 // a terminal would otherwise blow past the measured width.
+// Render bounds apply only to the view. The stored patch stays complete.
+const maxDisplayLineBytes = 8192
+
 func wrapCodeLine(line string, limit int) []string {
+	if len(line) > maxDisplayLineBytes {
+		cut := maxDisplayLineBytes
+		for cut > 0 && !utf8.RuneStart(line[cut]) {
+			cut--
+		}
+		line = line[:cut] + fmt.Sprintf(" ... [%d bytes omitted from display]", len(line)-cut)
+	}
 	line = expandTabs(line, 4)
-	if limit < 8 || lipgloss.Width(line) <= limit {
+	if limit < 8 {
 		return []string{line}
 	}
-	out := make([]string, 0, lipgloss.Width(line)/limit+1)
-	for lipgloss.Width(line) > limit {
+	out := []string{}
+	for line != "" {
 		head, tail := splitAtWidth(line, limit)
-		if head == "" {
+		if len(head) == 0 || len(tail) == 0 {
+			out = append(out, line)
 			break
 		}
 		out = append(out, head)
 		line = tail
 	}
-	return append(out, line)
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
 }
 
 // expandTabs turns tabs into spaces using a fixed tab stop, so display width

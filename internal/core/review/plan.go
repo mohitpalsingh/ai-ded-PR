@@ -216,7 +216,7 @@ func defaultRisk(f *models.ChangedFile) string {
 	case churn >= 100:
 		return "medium churn; check edge cases in the changed hunks"
 	default:
-		return "low churn; quick correctness pass"
+		return "Small diff; risk is not assessed by these rules"
 	}
 }
 
@@ -1137,13 +1137,14 @@ func wireToSteps(ws []stepWire, byPath map[string]*models.ChangedFile, seen map[
 			depends = append(depends, df.Path)
 		}
 		steps = append(steps, models.ReviewStep{
-			Path:       f.Path,
-			Rationale:  buildRationale(parts, f),
-			Focus:      compactFocus(w.Focus),
-			Risk:       level,
-			DependsOn:  depends,
-			EstMinutes: w.EstMinutes,
-			Status:     models.StatusPending,
+			ModelAssisted: parts.intent != "" || parts.deps != "" || parts.verify != "" || parts.risk != "",
+			Path:          f.Path,
+			Rationale:     buildRationale(parts, f),
+			Focus:         compactFocus(w.Focus),
+			Risk:          level,
+			DependsOn:     depends,
+			EstMinutes:    w.EstMinutes,
+			Status:        models.StatusPending,
 		})
 	}
 	return steps
