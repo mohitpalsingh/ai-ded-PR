@@ -1,0 +1,67 @@
+internal/core/review/live_test.go
+  s_922bac6cf3f1f5::t_8c65140b6d8ba9 6,45-112
+  s_922bac6cf3f1f5::t_9709300632b498 31
+  s_922bac6cf3f1f5::t_e536eb0f35fc24 1-5,7-30,32-44,113-116
+docs/litert-eval.md
+  s_922bac6cf3f1f5::t_e31c520f2c8559 11-13
+  s_922bac6cf3f1f5::t_7aeb2e85605a52 1-10,14-41
+internal/modelsvc/litert.py
+  s_922bac6cf3f1f5::t_9709300632b498 1-16,24-38
+  s_922bac6cf3f1f5::t_f9e0a870628bc6 17-23
+internal/modelsvc/client.go
+  s_922bac6cf3f1f5::t_9709300632b498 15,55-57,125-127
+internal/modelsvc/server.go
+  s_922bac6cf3f1f5::t_9709300632b498 23,29-31,116-118
+.github/workflows/ci.yml
+  s_922bac6cf3f1f5::t_518e101b2ac644 32-33
+CHANGELOG.md
+  s_922bac6cf3f1f5::t_518e101b2ac644 1-36
+internal/core/review/plan.go
+  s_922bac6cf3f1f5::t_4967c1eb1d6525 10,471,1213-1226
+  s_922bac6cf3f1f5::t_14c7a40941fa0d 1264,1273,1277-1280,1283-1305,1308
+  s_922bac6cf3f1f5::t_3a5e0ed9bc997d 470
+scripts/regression.sh
+  s_922bac6cf3f1f5::t_4ad9cac0691e95 37,51,85-87,230,232-234,245,249,311
+  s_922bac6cf3f1f5::t_129bff7e706bdd 160,307-310
+  s_922bac6cf3f1f5::t_e2ee7ebb28fe4c 312
+internal/core/review/plan_test.go
+  s_922bac6cf3f1f5::t_14c7a40941fa0d 469-487
+  s_922bac6cf3f1f5::t_4967c1eb1d6525 459-468
+scripts/setup-litert.sh
+  s_922bac6cf3f1f5::t_c4abed804cac52 1-26,32-36
+  s_922bac6cf3f1f5::t_14c7a40941fa0d 27-31
+internal/tui/model.go
+  s_922bac6cf3f1f5::t_9709300632b498 187,208,428,578
+VERSION
+  s_922bac6cf3f1f5::t_4ad9cac0691e95 1
+cmd/review/main.go
+  s_922bac6cf3f1f5::t_4ad9cac0691e95 246-254
+  s_922bac6cf3f1f5::t_129bff7e706bdd 272,274-277
+  s_922bac6cf3f1f5::t_9709300632b498 56,143,150,218,233,236
+README.md
+  s_922bac6cf3f1f5::t_09164d066dfb17 42-55,58-59
+  s_922bac6cf3f1f5::t_518e101b2ac644 3-5,9,11,14-15,22,40,56-57
+  s_922bac6cf3f1f5::t_4c4f175f096b01 41
+internal/modelsvc/litert.go
+  s_922bac6cf3f1f5::t_f9e0a870628bc6 88
+  s_922bac6cf3f1f5::t_c4abed804cac52 37-44,93,112-114
+  s_922bac6cf3f1f5::t_9709300632b498 1-36,45-87,89-92,94-111,115-145
+internal/modelsvc/litert_test.go
+  s_922bac6cf3f1f5::t_1b72cbca10bdb1 1-69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "9bfb499e70673d2304b4cf8dd9d4e3449bdf036d",
+  "prompts": {},
+  "sessions": {
+    "s_922bac6cf3f1f5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a32d-8248-7b61-b505-2fece238427a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Mohit Pal Singh <mohit.pal.singh@outlook.com>"
+    }
+  }
+}
