@@ -456,3 +456,32 @@ func TestOrderStepsCycleKeepsEverything(t *testing.T) {
 		seen[s.Path] = true
 	}
 }
+
+func TestSearchLiteralPaths(t *testing.T) {
+	pr := &models.PullRequest{Files: []models.ChangedFile{{Path: "a/x.go"}, {Path: "a/x_test.go"}, {Path: "b/x.go"}}}
+	p := NewPlanner(nil, nil)
+	for q, want := range map[string]string{"x.go": "a/x.go,b/x.go", "a/x.go": "a/x.go", " x_test.go ": "a/x_test.go"} {
+		if got := strings.Join(p.Search(context.Background(), pr, q), ","); got != want {
+			t.Errorf("%q: %s, want %s", q, got, want)
+		}
+	}
+}
+
+func TestSearchRejectsInventedAndDuplicatePaths(t *testing.T) {
+	pr := &models.PullRequest{Files: []models.ChangedFile{{Path: "src/a.go", Patch: "+retry()"}, {Path: "src/b.go"}}}
+	for answer, want := range map[string]string{
+		`["missing","src/b.go","src/b.go"]`: "src/b.go",
+		`["missing"]`:                       "src/a.go",
+		`["missing",false]`:                 "src/a.go",
+		`["src/b.go"`:                       "src/b.go",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, `{"choices":[{"message":{"content":`+strconv.Quote(answer)+`}}]}`)
+		}))
+		t.Cleanup(srv.Close)
+		got := NewPlanner(modelsvc.NewClient(srv.URL), nil).Search(context.Background(), pr, "retry")
+		if strings.Join(got, ",") != want {
+			t.Errorf("%s gave %v, want %s", answer, got, want)
+		}
+	}
+}

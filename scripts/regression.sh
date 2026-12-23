@@ -34,7 +34,7 @@ if [ -n "$INPUT_REPO" ]; then
   INPUT_REPO="$(cd -- "$INPUT_REPO" && pwd -P)" || exit 2
 fi
 DEFAULT_MODEL="$REAL_HOME/.cache/ai-pr-review/models/gemma-3-4b-it-Q4_K_M.gguf"
-FALLBACK_MODEL="${AI_DED_PR_TEST_MODEL:-}"
+TEST_MODEL="${AI_DED_PR_TEST_MODEL:-}"
 
 ports_clear() {
   local p
@@ -48,7 +48,7 @@ ports_clear() {
 if [ "$OFFLINE" -eq 0 ]; then
   command -v lsof >/dev/null || { echo "lsof is required for model port checks" >&2; exit 2; }
   ports_clear || exit 2
-  if [ ! -f "$DEFAULT_MODEL" ] && [ ! -f "$FALLBACK_MODEL" ]; then
+  if [ ! -f "$DEFAULT_MODEL" ] && [ ! -f "$TEST_MODEL" ]; then
     echo "No model available. Use --offline or set AI_DED_PR_TEST_MODEL." >&2
     exit 2
   fi
@@ -82,6 +82,9 @@ GOCACHE_REAL="$(GOTOOLCHAIN=local go env GOCACHE 2>/dev/null || true)"
 GOMODCACHE_REAL="$(GOTOOLCHAIN=local go env GOMODCACHE 2>/dev/null || true)"
 mkdir -p "$TEST_HOME/.cache/ai-pr-review" "$RUN_DIR/tmp" "$RUN_DIR/git-template" || exit 1
 ln -s "$REAL_HOME/.cache/ai-pr-review/models" "$TEST_HOME/.cache/ai-pr-review/models" || exit 1
+if [[ "$TEST_MODEL" == *.litertlm ]]; then
+  export AI_DED_PR_PYTHON="${AI_DED_PR_PYTHON:-$REAL_HOME/.cache/ai-pr-review/litert-venv/bin/python}"
+fi
 export HOME="$TEST_HOME" TMPDIR="$RUN_DIR/tmp"
 [ -n "$GOCACHE_REAL" ] && export GOCACHE="$GOCACHE_REAL"
 [ -n "$GOMODCACHE_REAL" ] && export GOMODCACHE="$GOMODCACHE_REAL"
@@ -154,7 +157,7 @@ try:
                 sys.exit("TUI exited unexpectedly")
             if quit_sent:
                 continue
-            if mode == "signal" and (b"model ready" in tail or b"Local model notes:" in tail):
+            if (mode == "offline-signal" and b"progress:" in tail) or (mode == "signal" and (b"model ready" in tail or b"Local model notes:" in tail)):
                 os.kill(pid, signal.SIGINT)
             elif mode == "help":
                 if not help_sent and b"Local model notes:" in tail:
@@ -224,12 +227,12 @@ check "heuristic Risk"              "$FILES" "$(grep -c -- '^- Risk:' "$RUN_DIR/
 MODEL_ARGS=(--no-ai)
 if [ "$OFFLINE" -eq 0 ]; then
   ports_clear || exit 2
-  echo "== 3. AI dump (default model preferred) =="
+  echo "== 3. AI dump =="
   MODEL_ARGS=()
-  if [ -f "$DEFAULT_MODEL" ]; then
+  if [ -n "$TEST_MODEL" ] && [ -f "$TEST_MODEL" ]; then
+    MODEL_ARGS=(--model "$TEST_MODEL"); echo "  using selected model: $TEST_MODEL"
+  elif [ -z "$TEST_MODEL" ] && [ -f "$DEFAULT_MODEL" ]; then
     echo "  using default model: $DEFAULT_MODEL"
-  elif [ -f "$FALLBACK_MODEL" ]; then
-    MODEL_ARGS=(--model "$FALLBACK_MODEL"); echo "  using fallback model: $FALLBACK_MODEL"
   else
     echo "Model disappeared before regression started" >&2; exit 2
   fi
@@ -239,10 +242,11 @@ if [ "$OFFLINE" -eq 0 ]; then
   check "AI Verify"                "$FILES" "$(grep -c -- '^- Verify:' "$RUN_DIR/regr-ai.txt")"
   check "AI Risk"                  "$FILES" "$(grep -c -- '^- Risk:' "$RUN_DIR/regr-ai.txt")"
   check "AI errors"                "0"      "$(grep -c 'ERROR' "$RUN_DIR/regr-ai.txt" || true)"
+  has "$RUN_DIR/regr-ai.txt" 'Local model notes: [1-9]' && ok "AI dump includes model notes" || bad "AI dump silently fell back"
   DEPS_FILES="$(grep -c -- 'deps:' "$RUN_DIR/regr-ai.txt" || true)"
   [ "$DEPS_FILES" -ge 1 ] && ok "dependency jump links ($DEPS_FILES files)" || bad "no dependency links in AI plan"
 
-  echo "== 4. TUI with default model =="
+  echo "== 4. TUI with selected model =="
   ports_clear || exit 2
   run_tui "$RUN_DIR/regr-tui.txt" help "$BIN" --repo "$REPO_ABS" --base HEAD~1 --head HEAD ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} || bad "TUI model/help smoke did not complete"
   strip_ansi "$RUN_DIR/regr-tui.txt" > "$RUN_DIR/regr-tui.clean.txt"
@@ -298,6 +302,12 @@ else
   else
     bad "offline TUI could not open and quit"
   fi
+fi
+
+if run_tui "$RUN_DIR/offline-signal.txt" offline-signal "$BIN" --demo; then
+  ok "demo exits cleanly on SIGINT"
+else
+  bad "demo did not exit cleanly on SIGINT"
 fi
 
 echo "== 6. ask subcommand =="

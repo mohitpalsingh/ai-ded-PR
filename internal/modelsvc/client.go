@@ -12,6 +12,7 @@ import (
 )
 
 type Client struct {
+	worker  *worker
 	BaseURL string
 	HTTP    *http.Client
 }
@@ -50,6 +51,9 @@ func (c *Client) Chat(ctx context.Context, system, user string) (string, error) 
 		},
 		Temperature: 0.2,
 		MaxTokens:   4096,
+	}
+	if c.worker != nil {
+		return c.worker.chat(ctx, body)
 	}
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL+"/v1/chat/completions", bytes.NewReader(b))
@@ -118,6 +122,9 @@ func (c *Client) Embed(ctx context.Context, texts []string) ([][]float64, error)
 }
 
 func (c *Client) Healthy(ctx context.Context) bool {
+	if c.worker != nil {
+		return ctx.Err() == nil
+	}
 	req, _ := http.NewRequestWithContext(ctx, "GET", c.BaseURL+"/health", nil)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {

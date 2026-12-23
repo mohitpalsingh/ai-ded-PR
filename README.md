@@ -1,21 +1,25 @@
 # ai-ded-pr
 
-**Review a pull request one file at a time, with a reason to open each file.** This Go terminal app orders changed files, shows the actual diff and keeps track of what you reviewed. Optional local AI adds reading notes. It does not approve changes, post comments, or send code to a hosted model.
+**Follow a pull request one file at a time.** Start with the implementation, jump to its tests and return to the same spot in the diff. Mark what you reviewed and pick up where you left off.
+
+[What's new in 1.3.0](CHANGELOG.md) · [Try the demo](#try-a-review-in-your-terminal) · [Use Gemma 4 locally](#optional-gemma-4-on-apple-silicon)
 
 ![Terminal review of an example PR](docs/screenshots/review.png)
 
-## First review: no account, model, or repository needed
+## Try a review in your terminal
 
-From this checkout, with the [Go toolchain](go.mod) installed:
+You need Git and [Go 1.27.2 or later](go.mod) for a source install. The demo runs offline without a GitHub account or model.
 
 ```sh
+git clone --branch v1.3.0 --depth 1 https://github.com/mohitpalsingh/ai-ded-PR.git
+cd ai-ded-PR
 ./scripts/install.sh
 ~/.local/bin/ai-ded-pr --demo
 ```
 
 The demo bundles a three-file change to a checkout retry policy. Open the implementation, then the test. The new test checks that attempt 3 is denied. Does it also check that attempt 2 is allowed? That judgment stays with you. Press **m** to mark the file reviewed, **s** to skip, **n** to advance and **q** to exit. For a noninteractive preview use `--demo --dump`.
 
-The installer builds a standalone executable. Go may fetch build dependencies. Installation does **not** require Homebrew, install packages, or fetch model weights. If you already have a trusted binary for your machine, `./scripts/install.sh --binary /path/to/ai-ded-pr` copies it without requiring Go. Add `~/.local/bin` to PATH if needed. This checkout has been exercised on Apple Silicon macOS; it is not a promise of prebuilt or notarized downloads on other systems.
+The installer builds a standalone executable. Go may fetch build dependencies. Add `~/.local/bin` to your PATH for the commands below. This is a source release tested on Apple silicon. The app reads changes and saves progress locally. It never posts comments or approves a PR.
 
 ## Review your own changes
 
@@ -33,7 +37,26 @@ ai-ded-pr --no-ai --dump                        # print built-in guide without i
 
 **GitHub:** Reads the PR and its changed-file pages; for private repos supply a read-only `GITHUB_TOKEN` or `GH_TOKEN`. The complete manifest must match GitHub's count and revision. The REST endpoint exposes at most 3,000 files. For larger PRs, use a local clone and compare the relevant refs. Missing or partial textual patches are labeled; inspect a local checkout instead of marking them reviewed. This mode contacts GitHub. The model never receives a request to post anything.
 
-**Optional AI:** Install a trusted compatible `llama-server` on your PATH and supply a local GGUF, e.g. `ai-ded-pr --model /path/to/gemma.gguf`. Existing default Gemma model installations are recognized. The model runs on loopback. Without a model, the same diff, navigation, marking and built-in notes work. Use `--no-ai` to explicitly disable inference. This preview intentionally has no automatic model downloads. Hardware needs for inference depend on your model; Apple Silicon with Gemma 3 4B is the original target.
+**Optional AI.** The built-in guide works on its own. For local model notes, choose Gemma 4 below or supply a trusted GGUF file with `--model /path/to/model.gguf` and `llama-server` on PATH. The GGUF server listens on loopback. Use `--no-ai` to skip inference.
+
+### Optional Gemma 4 on Apple silicon
+
+On macOS 27+ with [uv](https://docs.astral.sh/uv/), run from this checkout.
+
+```sh
+./scripts/setup-litert.sh
+make build
+model="$HOME/.cache/ai-pr-review/models/gemma-4-E2B-it_coreai_4k_32k.litertlm"
+./build/ai-ded-pr --model "$model"
+```
+
+Setup installs pinned nightly packages into a private Python 3.13 environment and downloads a 3.2 GB [Gemma 4 E2B instruction model](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm). It checks the model SHA-256. Both live under `~/.cache/ai-pr-review/`. Set `AI_DED_PR_PYTHON` to select another trusted interpreter with the same packages.
+
+A `.litertlm` path selects the [Core AI backend](https://developers.googleblog.com/run-gemma-4-faster-on-desktop-with-new-litert-accelerators/). The app requests an 8192-token context and talks to one local Python process over pipes. Each request starts a new conversation. This path skips llama-server and optional GGUF embeddings. First load can take longer while Core AI compiles and caches the model. The built-in guide stays available. Use **r** to refresh previously saved notes. GGUF remains the default.
+
+Use `ai-ded-pr --model "$model" --ai-dump --dump` to check model coverage on a local change. Compare every suggestion with the diff. In our retry test, Gemma misread `<=` as `==`.
+
+See [local evaluation](docs/litert-eval.md) for timings and quality checks.
 
 ## How the review works
 
