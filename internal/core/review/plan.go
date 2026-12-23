@@ -353,7 +353,39 @@ func baseName(p string) string {
 	return p
 }
 
+// A model can lose an equals sign when paraphrasing a boundary change.
+// Only quote simple, complete replacements with identical operands.
+var comparisonReturn = regexp.MustCompile(`^return\s+([a-zA-Z_]\w*)\s*(<=?|>=?)\s*([a-zA-Z_]\w*|[0-9]+);?$`)
+
+func boundaryChange(f *models.ChangedFile) (string, string) {
+	if f.Additions != 1 || f.Deletions != 1 || f.PatchPartial || f.PatchUnavailable {
+		return "", ""
+	}
+	var before, after []string
+	for line := range strings.SplitSeq(f.Patch, "\n") {
+		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+			continue
+		}
+		if strings.HasPrefix(line, "-") {
+			before = comparisonReturn.FindStringSubmatch(strings.TrimSpace(line[1:]))
+		}
+		if strings.HasPrefix(line, "+") {
+			after = comparisonReturn.FindStringSubmatch(strings.TrimSpace(line[1:]))
+		}
+	}
+	if before == nil || after == nil || before[1] != after[1] || before[3] != after[3] ||
+		before[2][0] != after[2][0] || before[2] == after[2] {
+		return "", ""
+	}
+	return fmt.Sprintf("Changes %s %s %s to %s %s %s", before[1], before[2], before[3], after[1], after[2], after[3]),
+		fmt.Sprintf("Check the result when %s equals %s and on either side of that boundary", after[1], after[3])
+}
+
 func buildRationale(p rationaleParts, f *models.ChangedFile) string {
+	if intent, verify := boundaryChange(f); intent != "" {
+		p.intent, p.verify = intent, verify
+		p.risk = "Callers may rely on the previous behavior at equality"
+	}
 	if p.intent == "" {
 		p.intent = defaultIntent(f)
 	}

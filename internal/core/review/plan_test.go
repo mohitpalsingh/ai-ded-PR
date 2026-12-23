@@ -485,3 +485,22 @@ func TestSearchRejectsInventedAndDuplicatePaths(t *testing.T) {
 		}
 	}
 }
+
+func TestBoundaryChangeUsesPatch(t *testing.T) {
+	f := models.ChangedFile{Additions: 1, Deletions: 1, Patch: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-  return bytes_used <= quota\n+  return bytes_used < quota"}
+	got := FormatRationale("- Intent: no change\n- Risk: returns 2", &f)
+	if !strings.Contains(got, "Changes bytes_used <= quota to bytes_used < quota") || strings.Contains(got, "returns 2") {
+		t.Fatal(got)
+	}
+	f.PatchPartial = true
+	if intent, _ := boundaryChange(&f); intent != "" {
+		t.Fatal(intent)
+	}
+	f.PatchPartial = false
+	for _, patch := range []string{"-return x <= 3\n+return x < 4", "-return x <= 3\n+return y < 3", "-return x <= 3\n+return x > 3"} {
+		f.Patch = patch
+		if intent, _ := boundaryChange(&f); intent != "" {
+			t.Fatal(intent)
+		}
+	}
+}

@@ -11,7 +11,7 @@
 You need Git and [Go 1.27.2 or later](go.mod) for a source install. The demo runs offline without a GitHub account or model.
 
 ```sh
-git clone --branch v1.3.0 --depth 1 https://github.com/mohitpalsingh/ai-ded-PR.git
+git clone --branch v1.3.0 https://github.com/mohitpalsingh/ai-ded-PR.git
 cd ai-ded-PR
 ./scripts/install.sh
 ~/.local/bin/ai-ded-pr --demo
@@ -50,11 +50,11 @@ model="$HOME/.cache/ai-pr-review/models/gemma-4-E2B-it_coreai_4k_32k.litertlm"
 ./build/ai-ded-pr --model "$model"
 ```
 
-Setup installs pinned nightly packages into a private Python 3.13 environment and downloads a 3.2 GB [Gemma 4 E2B instruction model](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm). It checks the model SHA-256. Both live under `~/.cache/ai-pr-review/`. Set `AI_DED_PR_PYTHON` to select another trusted interpreter with the same packages.
+Setup installs pinned nightly packages into a private Python 3.13 environment and downloads a 3.2 GB Apache-2.0 [Gemma 4 E2B instruction model](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm). It checks the model SHA-256. Both live under `~/.cache/ai-pr-review/`. Set `AI_DED_PR_PYTHON` to select another trusted interpreter with the same packages.
 
 A `.litertlm` path selects the [Core AI backend](https://developers.googleblog.com/run-gemma-4-faster-on-desktop-with-new-litert-accelerators/). The app requests an 8192-token context and talks to one local Python process over pipes. Each request starts a new conversation. This path skips llama-server and optional GGUF embeddings. First load can take longer while Core AI compiles and caches the model. The built-in guide stays available. Use **r** to refresh previously saved notes. GGUF remains the default.
 
-Use `ai-ded-pr --model "$model" --ai-dump --dump` to check model coverage on a local change. Compare every suggestion with the diff. In our retry test, Gemma misread `<=` as `==`.
+Use `ai-ded-pr --model "$model" --ai-dump --dump` to check model coverage on a local change. Compare every suggestion with the diff. During testing Gemma misread `<=` as `==`. The guide now takes simple return-boundary changes directly from the patch.
 
 See [local evaluation](docs/litert-eval.md) for timings and quality checks.
 

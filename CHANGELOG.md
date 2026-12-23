@@ -17,6 +17,7 @@ Follow the diff across files and get a second read from Gemma 4 on your Mac. The
 
 ### Fixed
 
+- For a single return comparison that changes only whether equality is allowed, the guide quotes the two expressions directly from the diff.
 - File search discards invented and duplicate paths. If no valid suggestions remain, it searches the loaded paths and patches.
 - Interrupting the terminal review with SIGINT now exits cleanly through the UI event loop.
 
