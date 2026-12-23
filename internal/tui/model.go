@@ -184,7 +184,7 @@ func (m *tuiModel) Init() tea.Cmd {
 			m.modelUnavailable = true
 			m.status = "No local model installed. Using the built-in review guide."
 		}
-		if _, err := os.Stat(m.cfg.EmbedModel); err == nil && !m.modelUnavailable {
+		if _, err := os.Stat(m.cfg.EmbedModel); err == nil && !m.modelUnavailable && !modelsvc.IsLiteRT(m.cfg.LLMModel) {
 			cmds = append(cmds, m.startEmbedServerCmd())
 		}
 	}
@@ -205,7 +205,7 @@ func (m *tuiModel) startServerCmd() tea.Cmd {
 		if err != nil {
 			return serverReadyMsg{err: err}
 		}
-		client := modelsvc.NewClient(srv.URL)
+		client := srv.Client()
 		// wait healthy
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
@@ -425,7 +425,7 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.screen = screenForm
 			m.sourceIn.Focus()
 		case "d":
-			m.status = "Use --model /path/to/trusted.gguf with llama-server installed; no downloads are started."
+			m.status = "Use --model with a trusted .gguf or Core AI .litertlm file."
 			return m, nil
 
 		case "q":
@@ -575,7 +575,7 @@ func (m *tuiModel) startEmbedServerCmd() tea.Cmd {
 		if err != nil {
 			return embedReadyMsg{err: err}
 		}
-		client := modelsvc.NewClient(srv.URL)
+		client := srv.Client()
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
 			if client.Healthy(m.ctx) {

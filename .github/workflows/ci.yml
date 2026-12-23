@@ -29,7 +29,8 @@ jobs:
       - run: test -z "$(gofmt -l cmd internal)"
       - run: go mod tidy -diff
       - run: bash -n scripts/install.sh && bash -n scripts/uninstall.sh && bash -n scripts/regression.sh && bash -n scripts/make-large-pr-fixture.sh && bash -n scripts/make-regression-fixture.sh
-      - run: python3 -m py_compile scripts/ansi2svg.py
+      - run: bash -n scripts/setup-litert.sh
+      - run: python3 -m py_compile scripts/ansi2svg.py internal/modelsvc/litert.py
       - name: Package CI build (unsigned)
         run: |
           mkdir -p "$RUNNER_TEMP/package"

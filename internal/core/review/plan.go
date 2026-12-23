@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -352,7 +353,39 @@ func baseName(p string) string {
 	return p
 }
 
+// A model can lose an equals sign when paraphrasing a boundary change.
+// Only quote simple, complete replacements with identical operands.
+var comparisonReturn = regexp.MustCompile(`^return\s+([a-zA-Z_]\w*)\s*(<=?|>=?)\s*([a-zA-Z_]\w*|[0-9]+);?$`)
+
+func boundaryChange(f *models.ChangedFile) (string, string) {
+	if f.Additions != 1 || f.Deletions != 1 || f.PatchPartial || f.PatchUnavailable {
+		return "", ""
+	}
+	var before, after []string
+	for line := range strings.SplitSeq(f.Patch, "\n") {
+		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+			continue
+		}
+		if strings.HasPrefix(line, "-") {
+			before = comparisonReturn.FindStringSubmatch(strings.TrimSpace(line[1:]))
+		}
+		if strings.HasPrefix(line, "+") {
+			after = comparisonReturn.FindStringSubmatch(strings.TrimSpace(line[1:]))
+		}
+	}
+	if before == nil || after == nil || before[1] != after[1] || before[3] != after[3] ||
+		before[2][0] != after[2][0] || before[2] == after[2] {
+		return "", ""
+	}
+	return fmt.Sprintf("Changes %s %s %s to %s %s %s", before[1], before[2], before[3], after[1], after[2], after[3]),
+		fmt.Sprintf("Check the result when %s equals %s and on either side of that boundary", after[1], after[3])
+}
+
 func buildRationale(p rationaleParts, f *models.ChangedFile) string {
+	if intent, verify := boundaryChange(f); intent != "" {
+		p.intent, p.verify = intent, verify
+		p.risk = "Callers may rely on the previous behavior at equality"
+	}
 	if p.intent == "" {
 		p.intent = defaultIntent(f)
 	}
@@ -465,6 +498,8 @@ Rationale rules — exactly four bullet lines, these exact prefixes, each under 
 - "- Dependencies: " first the exact changed paths this file imports or calls (as seen in the diff), then external contracts/services it touches.
 - "- Verify: " one or two concrete checks: a specific edge case, input, symbol, or call site to inspect. Never generic advice like "check correctness".
 - "- Risk: " the most plausible failure mode and its severity (low/medium/high).
+
+Before writing Intent, compare the removed and added expressions. For changed operators, evaluate the boundary input before and after. Comparisons produce booleans. State whether the result changes from true to false or false to true at equality. Do not claim an unchanged constant changed. For Risk, give a severity and a possible consequence for callers. Never invent return values.
 
 Ordering rules:
 - Steps must be in the exact linear order a senior reviewer should read them: shared types/interfaces/config consumed by others first, then core logic in call order (callee before caller), then entrypoints/APIs, then tests, then docs/resources.
@@ -1207,6 +1242,20 @@ func stripCodeFence(s string) string {
 
 // SearchRoutes asks LLM which changed files are relevant to query.
 func (p *Planner) Search(ctx context.Context, pr *models.PullRequest, query string) []string {
+	// Exact paths take precedence. Keep all basename matches when ambiguous.
+	qname := strings.TrimSpace(query)
+	var names []string
+	for _, f := range pr.Files {
+		if qname == f.Path {
+			return []string{f.Path}
+		}
+		if qname == path.Base(f.Path) {
+			names = append(names, f.Path)
+		}
+	}
+	if len(names) > 0 {
+		return names
+	}
 	// Semantic search first (aids guided review).
 	if p.Embedder != nil {
 		p.ensureFileEmbeddings(ctx, pr)
@@ -1244,15 +1293,7 @@ func (p *Planner) Search(ctx context.Context, pr *models.PullRequest, query stri
 		}
 	}
 	if p.Client == nil {
-		// keyword fallback
-		q := strings.ToLower(query)
-		var res []string
-		for _, f := range pr.Files {
-			if strings.Contains(strings.ToLower(f.Path), q) || strings.Contains(strings.ToLower(f.Patch), q) {
-				res = append(res, f.Path)
-			}
-		}
-		return res
+		return keywordSearch(pr, query)
 	}
 	var paths []string
 	for _, f := range pr.Files {
@@ -1261,32 +1302,42 @@ func (p *Planner) Search(ctx context.Context, pr *models.PullRequest, query stri
 	pb, _ := json.Marshal(paths)
 	prompt := fmt.Sprintf(`Given a PR and a reviewer question, return JSON array of file paths (from the list) most relevant. Question: %s
 Files: %s
+Choose the smallest set that directly answers the question. Distinguish implementation files from tests. Only include tests for questions about tests.
 Return only a JSON array of strings.`, query, string(pb))
 	out, _ := p.Client.Chat(ctx, "You only output JSON.", prompt)
 	out = stripCodeFence(out)
-	var res []string
-	if err := json.Unmarshal([]byte(out), &res); err != nil {
-		// try repair truncated
-		if err2 := json.Unmarshal([]byte(strings.TrimSpace(out)+"]"), &res); err2 != nil {
-			// keyword fallback
-			q := strings.ToLower(query)
-			for _, f := range pr.Files {
-				if strings.Contains(strings.ToLower(f.Path), q) || strings.Contains(strings.ToLower(f.Patch), q) {
-					res = append(res, f.Path)
-				}
-			}
-			return res
+	var candidates []string
+	if err := json.Unmarshal([]byte(out), &candidates); err != nil {
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out)+"]"), &candidates); err != nil {
+			return keywordSearch(pr, query)
 		}
 	}
-	if len(res) == 0 {
-		q := strings.ToLower(query)
-		for _, f := range pr.Files {
-			if strings.Contains(strings.ToLower(f.Path), q) || strings.Contains(strings.ToLower(f.Patch), q) {
-				res = append(res, f.Path)
-			}
+	remaining := make(map[string]bool, len(paths))
+	for _, name := range paths {
+		remaining[name] = true
+	}
+	var matches []string
+	for _, name := range candidates {
+		if remaining[name] {
+			matches = append(matches, name)
+			delete(remaining, name)
 		}
 	}
-	return res
+	if len(matches) == 0 {
+		return keywordSearch(pr, query)
+	}
+	return matches
+}
+
+func keywordSearch(pr *models.PullRequest, query string) []string {
+	q := strings.ToLower(query)
+	var matches []string
+	for _, f := range pr.Files {
+		if strings.Contains(strings.ToLower(f.Path), q) || strings.Contains(strings.ToLower(f.Patch), q) {
+			matches = append(matches, f.Path)
+		}
+	}
+	return matches
 }
 
 // --- semantic helpers -------------------------------------------------------

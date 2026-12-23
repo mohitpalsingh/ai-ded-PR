@@ -53,7 +53,7 @@ func main() {
 	baseFlag := flag.String("base", "", "Base ref (default HEAD~1, or HEAD for --worktree)")
 	worktree := flag.Bool("worktree", false, "Review tracked working-tree and staged changes against the base ref")
 	headFlag := flag.String("head", "", "Head ref for local diff")
-	modelFlag := flag.String("model", "", "Path to GGUF model")
+	modelFlag := flag.String("model", "", "Path to GGUF or Core AI .litertlm model")
 	noAIFlag := flag.Bool("no-ai", false, "Disable local AI (heuristic only)")
 	askFlag := flag.Bool("ask", false, "Ask a question over a PR/repo and print relevant files")
 	queryFlag := flag.String("q", "", "Question for --ask")
@@ -140,14 +140,14 @@ func main() {
 			if _, err := os.Stat(mp); err == nil {
 				srv, err := modelsvc.StartServer(ctx, "llama-server", mp, 18993, 8192, false)
 				if err == nil {
-					client = modelsvc.NewClient(srv.URL)
+					client = srv.Client()
 					for i := 0; i < 60 && !client.Healthy(ctx); i++ {
 						time.Sleep(500 * time.Millisecond)
 					}
 					defer srv.Stop()
 				}
 			}
-			if _, err := os.Stat(cfg.EmbedModel); err == nil {
+			if _, err := os.Stat(cfg.EmbedModel); err == nil && !modelsvc.IsLiteRT(cfg.LLMModel) {
 				esrv, err := modelsvc.StartEmbeddingServer(ctx, "llama-server", cfg.EmbedModel, 18994, 2048)
 				if err == nil {
 					embedClient = modelsvc.NewClient(esrv.URL)
@@ -215,7 +215,7 @@ func main() {
 			if _, err := os.Stat(mp); err == nil {
 				srv, err := modelsvc.StartServer(ctx, "llama-server", mp, 18993, 8192, false)
 				if err == nil {
-					client = modelsvc.NewClient(srv.URL)
+					client = srv.Client()
 					defer srv.Stop()
 					// wait healthy
 					for i := 0; i < 60 && !client.Healthy(ctx); i++ {
@@ -230,10 +230,10 @@ func main() {
 		}
 		var embedClient *modelsvc.Client
 		if *aiDumpFlag && !*noAIFlag && client != nil {
-			if _, err := os.Stat(cfg.EmbedModel); err == nil {
+			if _, err := os.Stat(cfg.EmbedModel); err == nil && !modelsvc.IsLiteRT(cfg.LLMModel) {
 				srv, err := modelsvc.StartEmbeddingServer(ctx, "llama-server", cfg.EmbedModel, 18994, 2048)
 				if err == nil {
-					embedClient = modelsvc.NewClient(srv.URL)
+					embedClient = srv.Client()
 					for i := 0; i < 60 && !embedClient.Healthy(ctx); i++ {
 						time.Sleep(500 * time.Millisecond)
 					}
@@ -243,6 +243,15 @@ func main() {
 		}
 		planner := review.NewPlanner(client, embedClient)
 		plan, _ := planner.Plan(ctx, pr)
+		if *aiDumpFlag && !*noAIFlag {
+			count := 0
+			for _, step := range plan.Steps {
+				if step.ModelAssisted {
+					count++
+				}
+			}
+			fmt.Printf("Local model notes: %d/%d\n", count, len(plan.Steps))
+		}
 		for _, s := range plan.Steps {
 			fmt.Printf("%2d %-10s %s\n", s.Order, s.Status, s.Path)
 			if s.Rationale != "" {
@@ -260,14 +269,14 @@ func main() {
 	}
 
 	m := tui.New(cfg, *noAIFlag, opts...)
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithoutSignalHandler())
 
-	// Handle Ctrl+C / SIGTERM / SIGHUP without leaving llama-server children behind.
+	// Quit through the event loop so shutdown runs after the last model update.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
 	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		<-sigCh
-		m.Shutdown()
 		p.Quit()
 	}()
 

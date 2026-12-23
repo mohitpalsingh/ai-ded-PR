@@ -456,3 +456,51 @@ func TestOrderStepsCycleKeepsEverything(t *testing.T) {
 		seen[s.Path] = true
 	}
 }
+
+func TestSearchLiteralPaths(t *testing.T) {
+	pr := &models.PullRequest{Files: []models.ChangedFile{{Path: "a/x.go"}, {Path: "a/x_test.go"}, {Path: "b/x.go"}}}
+	p := NewPlanner(nil, nil)
+	for q, want := range map[string]string{"x.go": "a/x.go,b/x.go", "a/x.go": "a/x.go", " x_test.go ": "a/x_test.go"} {
+		if got := strings.Join(p.Search(context.Background(), pr, q), ","); got != want {
+			t.Errorf("%q: %s, want %s", q, got, want)
+		}
+	}
+}
+
+func TestSearchRejectsInventedAndDuplicatePaths(t *testing.T) {
+	pr := &models.PullRequest{Files: []models.ChangedFile{{Path: "src/a.go", Patch: "+retry()"}, {Path: "src/b.go"}}}
+	for answer, want := range map[string]string{
+		`["missing","src/b.go","src/b.go"]`: "src/b.go",
+		`["missing"]`:                       "src/a.go",
+		`["missing",false]`:                 "src/a.go",
+		`["src/b.go"`:                       "src/b.go",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, `{"choices":[{"message":{"content":`+strconv.Quote(answer)+`}}]}`)
+		}))
+		t.Cleanup(srv.Close)
+		got := NewPlanner(modelsvc.NewClient(srv.URL), nil).Search(context.Background(), pr, "retry")
+		if strings.Join(got, ",") != want {
+			t.Errorf("%s gave %v, want %s", answer, got, want)
+		}
+	}
+}
+
+func TestBoundaryChangeUsesPatch(t *testing.T) {
+	f := models.ChangedFile{Additions: 1, Deletions: 1, Patch: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-  return bytes_used <= quota\n+  return bytes_used < quota"}
+	got := FormatRationale("- Intent: no change\n- Risk: returns 2", &f)
+	if !strings.Contains(got, "Changes bytes_used <= quota to bytes_used < quota") || strings.Contains(got, "returns 2") {
+		t.Fatal(got)
+	}
+	f.PatchPartial = true
+	if intent, _ := boundaryChange(&f); intent != "" {
+		t.Fatal(intent)
+	}
+	f.PatchPartial = false
+	for _, patch := range []string{"-return x <= 3\n+return x < 4", "-return x <= 3\n+return y < 3", "-return x <= 3\n+return x > 3"} {
+		f.Patch = patch
+		if intent, _ := boundaryChange(&f); intent != "" {
+			t.Fatal(intent)
+		}
+	}
+}

@@ -20,11 +20,15 @@ type Server struct {
 	URL  string
 	Log  string
 
+	worker  *worker
 	logFile *os.File
 	once    sync.Once
 }
 
 func StartServer(ctx context.Context, binary, modelPath string, port, ctxSize int, embedding bool) (*Server, error) {
+	if !embedding && IsLiteRT(modelPath) {
+		return startLiteRT(ctx, modelPath, ctxSize)
+	}
 	if binary == "" {
 		binary = "llama-server"
 	}
@@ -109,7 +113,9 @@ func (s *Server) Stop() {
 	s.once.Do(func() {
 		if s.Cmd != nil && s.Cmd.Process != nil {
 			pid := s.Cmd.Process.Pid
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			if s.worker == nil {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
 			_ = s.Cmd.Process.Kill()
 			_ = s.Cmd.Wait()
 		}
