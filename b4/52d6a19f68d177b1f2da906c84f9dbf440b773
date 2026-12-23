@@ -1,0 +1,28 @@
+internal/core/review/plan.go
+  s_922bac6cf3f1f5::t_a99928b51e4fe2 356-383,385-388
+internal/core/review/plan_test.go
+  s_922bac6cf3f1f5::t_a99928b51e4fe2 488-506
+README.md
+  s_922bac6cf3f1f5::t_30ff47828945f7 14,53,57
+CHANGELOG.md
+  s_922bac6cf3f1f5::t_30ff47828945f7 20
+docs/litert-eval.md
+  s_922bac6cf3f1f5::t_89e62000dac8ba 7,21,30-36
+  s_922bac6cf3f1f5::t_d9704367aacd85 37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "b452d6a19f68d177b1f2da906c84f9dbf440b773",
+  "prompts": {},
+  "sessions": {
+    "s_922bac6cf3f1f5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a32d-8248-7b61-b505-2fece238427a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Mohit Pal Singh <mohit.pal.singh@outlook.com>"
+    }
+  }
+}
